@@ -14,6 +14,7 @@
 #include "log.h"
 #include "home.h"
 #include "youtube.h"
+#include "innertube.h"
 #include "history.h"
 #include "audio.h"
 #include "video_player.h"
@@ -21,7 +22,8 @@
 #define CARD_COLUMNS 3
 #define CARD_ROWS 2
 #define SIDEBAR_ITEMS 6
-#define ONLINE_VIDEO_CAPACITY 24
+#define ONLINE_VIDEO_CAPACITY 48
+#define FEED_FETCH_CAPACITY 24
 #define THUMBNAIL_BUFFER_SIZE 131072
 
 static vita2d_pgf *font;
@@ -184,11 +186,33 @@ static unsigned int shorts_comment_count = 0;
 static volatile int shorts_meta_state = 0; /* 0=idle, 1=cargando, 2=listo */
 static int shorts_meta_thread = -1;
 static char shorts_meta_video_id[32] = {0};
+static int shorts_meta_is_short = 0;
 static char shorts_meta_channel[64] = {0};
 static char shorts_meta_avatar_url[512] = {0};
 static unsigned char shorts_meta_avatar_buf[65536];
 static volatile int shorts_meta_avatar_bytes = 0;
 static vita2d_texture *player_author_avatar_tex = NULL;
+
+/* Precarga silenciosa en segundo plano del feed infinito de Shorts */
+static YoutubeVideo shorts_prefetch_buf[24];
+static unsigned int shorts_prefetch_count = 0;
+static volatile int shorts_prefetch_state = 0; /* 0=idle, 1=cargando, 2=listo */
+static int shorts_prefetch_thread = -1;
+
+/* Seguimiento de tiempo real visto para el historial de YouTube (Shorts vs Videos) */
+static InnerTubeWatchSession s_watch_session;
+static InnerTubeWatchSession s_watch_staged_session;
+static YoutubeVideo s_watch_current_video;
+static int s_watch_has_video = 0;
+static int s_watch_marked_local = 0;
+static unsigned int s_watch_max_sec = 0;
+static unsigned int s_watch_last_ping_sec = 0;
+
+static InnerTubeWatchSession s_ping_job_ws;
+static unsigned int s_ping_job_sec = 0;
+static int s_ping_job_final = 0;
+static volatile int s_ping_busy = 0;
+static int s_ping_thread = -1;
 
 /* Estado del flujo OAuth 2.0 Device Flow en segundo plano */
 static AuthDeviceCode oauth_device_code;
@@ -444,7 +468,7 @@ static int search_worker(SceSize args, void *arg)
     (void)args;
     (void)arg;
     result = youtube_search_videos(search_worker_query, search_videos,
-                                   ONLINE_VIDEO_CAPACITY);
+                                   FEED_FETCH_CAPACITY);
     if (search_worker_cancel || search_worker_state == -2) return 0;
 
     int sh_res = youtube_search_shorts(search_worker_query, home_shorts_videos,
@@ -501,9 +525,9 @@ static int startup_worker(SceSize args, void *arg)
     (void)args;
     (void)arg;
     if (target_view == 1) {
-        result = youtube_shorts(online_videos, ONLINE_VIDEO_CAPACITY);
+        result = youtube_shorts(online_videos, FEED_FETCH_CAPACITY);
     } else if (target_view == 0) {
-        result = youtube_home(online_videos, ONLINE_VIDEO_CAPACITY);
+        result = youtube_home(online_videos, FEED_FETCH_CAPACITY);
         if (startup_worker_cancel || startup_worker_state == -2) return 0;
         if (result > 0) {
             loaded_feed_view = (int)target_view;
@@ -515,7 +539,7 @@ static int startup_worker(SceSize args, void *arg)
         home_shorts_thumb_idx = 0;
         home_shorts_thumbs_done = (home_shorts_count == 0) ? 1 : 0;
     } else {
-        result = youtube_trending(online_videos, ONLINE_VIDEO_CAPACITY);
+        result = youtube_trending(online_videos, FEED_FETCH_CAPACITY);
         if (startup_worker_cancel || startup_worker_state == -2) return 0;
         if (result > 0) {
             loaded_feed_view = (int)target_view;
@@ -637,7 +661,7 @@ static int subs_worker(SceSize args, void *arg)
     (void)args;
     (void)arg;
 
-    result = youtube_subscriptions(subs_videos, ONLINE_VIDEO_CAPACITY);
+    result = youtube_subscriptions(subs_videos, FEED_FETCH_CAPACITY);
     if (subs_worker_cancel || subs_worker_state == -2) return 0;
     if (result <= 0) {
         subs_worker_state = -1;
@@ -826,6 +850,108 @@ static void update_history_loading(void)
     }
 }
 
+static int watch_ping_worker(SceSize args, void *arg)
+{
+    (void)args;
+    (void)arg;
+    innertube_watch_ping(youtube_auth_session(), &s_ping_job_ws, s_ping_job_sec, s_ping_job_final);
+    s_ping_busy = 0;
+    return 0;
+}
+
+static void trigger_watch_ping(unsigned int watched_sec, int is_final)
+{
+    if (!s_watch_session.valid || s_ping_busy) return;
+    if (s_ping_thread >= 0) {
+        sceKernelWaitThreadEnd(s_ping_thread, NULL, NULL);
+        sceKernelDeleteThread(s_ping_thread);
+        s_ping_thread = -1;
+    }
+
+    s_ping_job_ws = s_watch_session;
+    s_ping_job_sec = watched_sec;
+    s_ping_job_final = is_final;
+    s_ping_busy = 1;
+
+    /* Actualizar el estado en el hilo principal para que el proximo st= sea coherente */
+    s_watch_session.playback_sent = 1;
+    s_watch_session.last_reported_sec = watched_sec;
+
+    s_ping_thread = sceKernelCreateThread("VitaTubeWatchPing", watch_ping_worker,
+                                          0x10000100, 128 * 1024, 0, 0, NULL);
+    if (s_ping_thread >= 0) {
+        if (sceKernelStartThread(s_ping_thread, 0, NULL) < 0) {
+            sceKernelDeleteThread(s_ping_thread);
+            s_ping_thread = -1;
+            s_ping_busy = 0;
+        }
+    } else {
+        s_ping_busy = 0;
+    }
+}
+
+static void flush_watch_progress(void)
+{
+    if (!s_watch_has_video) return;
+
+    unsigned int cur_sec = (unsigned int)(video_player_get_current_time() / 1000);
+    unsigned int watched = (cur_sec > s_watch_max_sec) ? cur_sec : s_watch_max_sec;
+    unsigned int min_thresh = s_watch_session.is_short ? 3 : 5;
+    if (s_watch_session.length_sec > 0 && s_watch_session.length_sec < min_thresh) {
+        min_thresh = 2;
+    }
+
+    if (watched >= min_thresh) {
+        if (!s_watch_marked_local && s_watch_current_video.id[0]) {
+            history_add(&s_watch_current_video);
+            youtube_mark_video_watched(s_watch_current_video.id);
+            s_watch_marked_local = 1;
+        }
+        if (s_watch_session.valid) {
+            trigger_watch_ping(watched, 1);
+        }
+    }
+
+    s_watch_has_video = 0;
+    s_watch_marked_local = 0;
+    s_watch_max_sec = 0;
+    s_watch_last_ping_sec = 0;
+    memset(&s_watch_session, 0, sizeof(s_watch_session));
+}
+
+static int shorts_prefetch_worker(SceSize args, void *arg)
+{
+    (void)args;
+    (void)arg;
+    int cnt = youtube_shorts(shorts_prefetch_buf, 20);
+    shorts_prefetch_count = (cnt > 0) ? (unsigned int)cnt : 0;
+    shorts_prefetch_state = 2;
+    return 0;
+}
+
+static void start_shorts_prefetch(void)
+{
+    if (shorts_prefetch_state == 1) return;
+    if (shorts_prefetch_thread >= 0) {
+        sceKernelWaitThreadEnd(shorts_prefetch_thread, NULL, NULL);
+        sceKernelDeleteThread(shorts_prefetch_thread);
+        shorts_prefetch_thread = -1;
+    }
+    shorts_prefetch_count = 0;
+    shorts_prefetch_state = 1;
+    shorts_prefetch_thread = sceKernelCreateThread("VitaTubeShortsPrefetch", shorts_prefetch_worker,
+                                                   0x10000100, 256 * 1024, 0, 0, NULL);
+    if (shorts_prefetch_thread >= 0) {
+        if (sceKernelStartThread(shorts_prefetch_thread, 0, NULL) < 0) {
+            sceKernelDeleteThread(shorts_prefetch_thread);
+            shorts_prefetch_thread = -1;
+            shorts_prefetch_state = 0;
+        }
+    } else {
+        shorts_prefetch_state = 0;
+    }
+}
+
 static int shorts_meta_worker(SceSize args, void *arg)
 {
     (void)args;
@@ -836,8 +962,9 @@ static int shorts_meta_worker(SceSize args, void *arg)
     memset(temp_comments, 0, sizeof(temp_comments));
     shorts_meta_avatar_bytes = 0;
 
-    /* Notificar a Google InnerTube que el video/Short se esta reproduciendo con la cuenta OAuth */
-    youtube_report_watch(shorts_meta_video_id);
+    /* Preparar sesion de seguimiento (NO reporta como visto hasta ver unos segundos reales) */
+    innertube_watch_init(youtube_auth_session(), shorts_meta_video_id, shorts_meta_is_short,
+                         "es", youtube_region(), &s_watch_staged_session);
 
     int cnt = youtube_get_comments(shorts_meta_video_id,
                                    ch_buf, sizeof(ch_buf),
@@ -872,6 +999,7 @@ static void start_shorts_meta_request(const char *video_id)
         shorts_meta_thread = -1;
     }
     snprintf(shorts_meta_video_id, sizeof(shorts_meta_video_id), "%s", video_id);
+    shorts_meta_is_short = (active_view == 1 && !player_active) ? 1 : 0;
     shorts_meta_channel[0] = '\0';
     shorts_meta_avatar_url[0] = '\0';
     shorts_meta_avatar_bytes = 0;
@@ -915,6 +1043,9 @@ static void start_short_playback(unsigned int idx)
     if (idx >= online_video_count) return;
     YoutubeVideo *v = &online_videos[idx];
 
+    /* Reportar el tiempo exacto visto del Short anterior antes de cambiar */
+    flush_watch_progress();
+
     shorts_index = idx;
     shorts_playing_index = (int)idx;
     shorts_show_comments = 0;
@@ -922,8 +1053,14 @@ static void start_short_playback(unsigned int idx)
     shorts_comment_count = 0;
     shorts_meta_state = 0;
 
-    history_add(v);
-    youtube_mark_video_watched(v->id);
+    s_watch_current_video = *v;
+    s_watch_has_video = 1;
+    s_watch_marked_local = 0;
+    s_watch_max_sec = 0;
+    s_watch_last_ping_sec = 0;
+    memset(&s_watch_session, 0, sizeof(s_watch_session));
+    s_watch_session.is_short = 1;
+
     video_player_close();
     video_player_set_loop(1);
     free_author_avatar_texture();
@@ -946,15 +1083,21 @@ static void start_short_playback(unsigned int idx)
     player_like_state = youtube_get_video_rating(player_video_id);
     s_phone_ui_dirty = 1;
 
-    /* Siempre solicitar nombre real del canal, imagen del canal y comentarios en segundo plano */
+    /* En Shorts no activamos player_active de pantalla completa; se dibuja en el marco 9:16 de Shorts */
+    player_active = 0;
+
+    /* Siempre solicitar nombre real del canal, imagen del canal, tracking de Short y comentarios */
     start_shorts_meta_request(player_video_id);
+
+    /* Precargar silenciosamente mas Shorts en segundo plano cuando quedan pocos en la lista */
+    if (online_video_count <= idx + 6) {
+        start_shorts_prefetch();
+    }
 
     player_url[0] = '\0';
     player_error_msg[0] = '\0';
     player_quality = youtube_max_quality();
     player_state = 1;
-    /* En Shorts no activamos player_active de pantalla completa; se dibuja en el marco 9:16 de Shorts */
-    player_active = 0;
 
     player_thread = sceKernelCreateThread("VitaTubeStreams", player_worker,
                                           0x10000100, 256 * 1024, 0, 0, NULL);
@@ -995,8 +1138,17 @@ static void player_switch_quality(unsigned int new_q)
 static void open_player_for_video(const YoutubeVideo *video)
 {
     if (!video) return;
-    history_add(video);
-    youtube_mark_video_watched(video->id);
+
+    /* Reportar el tiempo exacto visto del video anterior antes de abrir otro */
+    flush_watch_progress();
+
+    s_watch_current_video = *video;
+    s_watch_has_video = 1;
+    s_watch_marked_local = 0;
+    s_watch_max_sec = 0;
+    s_watch_last_ping_sec = 0;
+    memset(&s_watch_session, 0, sizeof(s_watch_session));
+    s_watch_session.is_short = 0;
 
     video_player_close();
     video_player_set_loop(0);
@@ -1069,17 +1221,69 @@ static void open_player_for_video(const YoutubeVideo *video)
 
 static void update_player(void)
 {
+    /* Incorporar silenciosamente los nuevos Shorts precargados en segundo plano sin reiniciar la vista */
+    if (shorts_prefetch_state == 2) {
+        shorts_prefetch_state = 0;
+        if (active_view == 1 && !search_results_active && shorts_prefetch_count > 0) {
+            /* Si la lista esta cerca del limite y ya avanzamos varios Shorts, liberar los primeros */
+            if (online_video_count + 10 >= ONLINE_VIDEO_CAPACITY && shorts_index > 10) {
+                unsigned int drop = 10;
+                for (unsigned int i = 0; i < drop; i++) {
+                    if (online_thumbnails[i]) {
+                        vita2d_wait_rendering_done();
+                        vita2d_free_texture(online_thumbnails[i]);
+                        online_thumbnails[i] = NULL;
+                    }
+                }
+                for (unsigned int i = drop; i < online_video_count; i++) {
+                    online_videos[i - drop] = online_videos[i];
+                    online_thumbnails[i - drop] = online_thumbnails[i];
+                    online_thumbnails[i] = NULL;
+                }
+                online_video_count -= drop;
+                shorts_index -= drop;
+                if (shorts_playing_index >= (int)drop) {
+                    shorts_playing_index -= (int)drop;
+                }
+            }
+
+            unsigned int appended = 0;
+            for (unsigned int i = 0; i < shorts_prefetch_count && online_video_count < ONLINE_VIDEO_CAPACITY; i++) {
+                int dup = 0;
+                for (unsigned int j = 0; j < online_video_count; j++) {
+                    if (strcmp(online_videos[j].id, shorts_prefetch_buf[i].id) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    online_videos[online_video_count] = shorts_prefetch_buf[i];
+                    online_thumbnails[online_video_count] = NULL;
+                    online_video_count++;
+                    appended++;
+                }
+            }
+            if (appended > 0) {
+                vt_log(VT_LOG_INFO, "[Shorts] Precarga silenciosa: +%u Shorts (total=%u)",
+                       appended, online_video_count);
+            }
+        }
+    }
+
     if (shorts_meta_state == 2) {
         shorts_meta_state = 0;
         if (strcmp(player_video_id, shorts_meta_video_id) == 0) {
+            if (strcmp(s_watch_staged_session.video_id, player_video_id) == 0) {
+                s_watch_session = s_watch_staged_session;
+            }
             if (shorts_meta_channel[0] != '\0') {
                 snprintf(player_video_author, sizeof(player_video_author), "%s", shorts_meta_channel);
+                snprintf(s_watch_current_video.channel, sizeof(s_watch_current_video.channel), "%s", shorts_meta_channel);
                 player_is_subscribed = youtube_is_channel_subscribed(player_video_author);
                 if (active_view == 1 && shorts_index < online_video_count &&
                     strcmp(online_videos[shorts_index].id, shorts_meta_video_id) == 0) {
                     snprintf(online_videos[shorts_index].channel,
                              sizeof(online_videos[shorts_index].channel), "%s", shorts_meta_channel);
-                    history_add(&online_videos[shorts_index]);
                 }
             }
             if (shorts_meta_avatar_bytes > 64) {
@@ -1090,6 +1294,38 @@ static void update_player(void)
             }
         }
         s_phone_ui_dirty = 1;
+    }
+
+    /* Seguimiento de tiempo real visto para reportar al historial de YouTube solo segun lo visto */
+    if (s_watch_has_video && video_player_has_frame() &&
+        (player_active || (active_view == 1 && !search_results_active))) {
+        VideoPlayerStatus vst = video_player_get_status();
+        if (vst == VPLAYER_PLAYING || vst == VPLAYER_PAUSED) {
+            unsigned int cur_sec = (unsigned int)(video_player_get_current_time() / 1000);
+            if (cur_sec > s_watch_max_sec) {
+                s_watch_max_sec = cur_sec;
+            }
+            unsigned int min_thresh = s_watch_session.is_short ? 3 : 5;
+            if (s_watch_session.length_sec > 0 && s_watch_session.length_sec < min_thresh) {
+                min_thresh = 2;
+            }
+            if (s_watch_max_sec >= min_thresh) {
+                if (!s_watch_marked_local && s_watch_current_video.id[0]) {
+                    history_add(&s_watch_current_video);
+                    youtube_mark_video_watched(s_watch_current_video.id);
+                    s_watch_marked_local = 1;
+                }
+                if (s_watch_session.valid) {
+                    if (!s_watch_session.playback_sent) {
+                        trigger_watch_ping(s_watch_max_sec, 0);
+                        s_watch_last_ping_sec = s_watch_max_sec;
+                    } else if (cur_sec >= s_watch_last_ping_sec + 15) {
+                        trigger_watch_ping(cur_sec, 0);
+                        s_watch_last_ping_sec = cur_sec;
+                    }
+                }
+            }
+        }
     }
 
     if (player_state == 2) {
@@ -1893,6 +2129,7 @@ static void open_home_short_at(unsigned int short_idx)
     search_results_active = 0;
     status_message = "Reproduciendo Shorts";
     start_short_playback(short_idx);
+    start_shorts_prefetch();
 }
 
 static void draw_home_shorts_shelf(void)
@@ -2464,17 +2701,12 @@ static void advance_to_next_short(void)
     if (shorts_index + 1 < online_video_count) {
         start_short_playback(shorts_index + 1);
         status_message = "Siguiente Short";
-    } else if (startup_worker_state != 1) {
-        video_player_close();
-        stop_startup_worker();
-        clear_thumbnails(online_thumbnails);
-        online_video_count = 0;
-        shorts_index = 0;
-        shorts_playing_index = -1;
-        shorts_show_comments = 0;
-        s_phone_ui_dirty = 1;
-        status_message = "Cargando mas Shorts...";
-        start_startup_request();
+    } else {
+        /* Nunca borrar la pantalla ni reiniciar la interfaz de Shorts: precargar mas en segundo plano */
+        if (shorts_prefetch_state == 0) {
+            start_shorts_prefetch();
+        }
+        status_message = "Cargando mas Shorts en segundo plano...";
     }
 }
 
@@ -2482,6 +2714,7 @@ static void switch_to_sidebar_view(unsigned int new_view)
 {
     unsigned int prev_view = active_view;
     if (prev_view == 1 && new_view != 1 && !player_active) {
+        flush_watch_progress();
         video_player_close();
         shorts_playing_index = -1;
         shorts_show_comments = 0;
@@ -3160,6 +3393,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
 
         /* Salir del reproductor con Triangulo o Circulo */
         if (pressed & (SCE_CTRL_TRIANGLE | SCE_CTRL_CIRCLE)) {
+            flush_watch_progress();
             video_player_close();
             player_active = 0;
             player_error_msg[0] = '\0';
@@ -5875,6 +6109,7 @@ void home_draw(void)
 void home_shutdown(void)
 {
     log_event("home_shutdown");
+    flush_watch_progress();
     save_recent_searches();
     stop_oauth_worker();
     video_player_close();
@@ -5917,6 +6152,16 @@ void home_shutdown(void)
         sceKernelWaitThreadEnd(shorts_meta_thread, NULL, NULL);
         sceKernelDeleteThread(shorts_meta_thread);
         shorts_meta_thread = -1;
+    }
+    if (shorts_prefetch_thread >= 0) {
+        sceKernelWaitThreadEnd(shorts_prefetch_thread, NULL, NULL);
+        sceKernelDeleteThread(shorts_prefetch_thread);
+        shorts_prefetch_thread = -1;
+    }
+    if (s_ping_thread >= 0) {
+        sceKernelWaitThreadEnd(s_ping_thread, NULL, NULL);
+        sceKernelDeleteThread(s_ping_thread);
+        s_ping_thread = -1;
     }
     if (player_thread >= 0) {
         sceKernelWaitThreadEnd(player_thread, NULL, NULL);

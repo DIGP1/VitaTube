@@ -1767,7 +1767,7 @@ static json_t *request_player_tracking_json(AuthSession *session,
 
     const char *custom_ua = NULL;
     if (client_mode == 1) {
-        /* ANDROID_VR: Devuelve playabilityStatus="OK", playbackTracking y streamingData.formats (.mp4 directo) */
+        /* ANDROID_VR: Respaldo para streamingData.formats (.mp4 directo) */
         json_object_set_new(client, "clientName", json_string("ANDROID_VR"));
         json_object_set_new(client, "clientVersion", json_string("1.56.21"));
         json_object_set_new(client, "deviceMake", json_string("Oculus"));
@@ -1777,7 +1777,7 @@ static json_t *request_player_tracking_json(AuthSession *session,
         json_object_set_new(client, "osVersion", json_string("12L"));
         custom_ua = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     } else if (client_mode == 2) {
-        /* IOS: Segundo respaldo para streamingData.formats y playbackTracking */
+        /* IOS: Segundo respaldo para streamingData.formats */
         json_object_set_new(client, "clientName", json_string("IOS"));
         json_object_set_new(client, "clientVersion", json_string("19.45.4"));
         json_object_set_new(client, "deviceMake", json_string("Apple"));
@@ -1785,6 +1785,13 @@ static json_t *request_player_tracking_json(AuthSession *session,
         json_object_set_new(client, "osName", json_string("iPhone"));
         json_object_set_new(client, "osVersion", json_string("18.1.0.22B83"));
         custom_ua = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
+    } else if (client_mode == 3) {
+        /* TVHTML5_SIMPLY_EMBEDDED_PLAYER con OAuth: devuelve playabilityStatus="OK" y playbackTracking valido */
+        json_object_set_new(client, "clientName", json_string("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
+        json_object_set_new(client, "clientVersion", json_string("2.0"));
+        json_t *tp = json_object();
+        json_object_set_new(tp, "embedUrl", json_string("https://www.youtube.com/"));
+        json_object_set_new(context, "thirdParty", tp);
     } else {
         json_object_set_new(client, "clientName", json_string("TVHTML5"));
         json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
@@ -2013,6 +2020,22 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
     }
 
     if (!root || !play_status || strcmp(play_status, "OK") != 0) {
+        /* TVHTML5_SIMPLY_EMBEDDED_PLAYER (modo 3) con OAuth 2.0 devuelve playabilityStatus="OK" y playbackTracking */
+        json_t *emb_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, 3);
+        if (emb_root) {
+            json_t *eps = json_object_get(emb_root, "playabilityStatus");
+            const char *est = json_is_object(eps) ? json_string_value(json_object_get(eps, "status")) : NULL;
+            if ((est && strcmp(est, "OK") == 0) || !root) {
+                if (root) json_decref(root);
+                root = emb_root;
+                play_status = est;
+            } else {
+                json_decref(emb_root);
+            }
+        }
+    }
+
+    if (!root || !play_status || strcmp(play_status, "OK") != 0) {
         json_t *tv_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, 0);
         if (tv_root) {
             json_t *ps = json_object_get(tv_root, "playabilityStatus");
@@ -2023,21 +2046,6 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
                 play_status = st_str;
             } else {
                 json_decref(tv_root);
-            }
-        }
-    }
-
-    if (!root || !play_status || strcmp(play_status, "OK") != 0) {
-        json_t *vr_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, 1);
-        if (vr_root) {
-            json_t *eps = json_object_get(vr_root, "playabilityStatus");
-            const char *est = json_is_object(eps) ? json_string_value(json_object_get(eps, "status")) : NULL;
-            if ((est && strcmp(est, "OK") == 0) || !root) {
-                if (root) json_decref(root);
-                root = vr_root;
-                play_status = est;
-            } else {
-                json_decref(vr_root);
             }
         }
     }
