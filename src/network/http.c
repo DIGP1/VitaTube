@@ -210,6 +210,77 @@ int http_get_binary(const char *url, void *response, unsigned int response_size)
     return total;
 }
 
+typedef struct {
+    FILE *fp;
+    volatile int *stop_flag;
+    volatile unsigned int *bytes_downloaded;
+    unsigned int total;
+} CurlStreamDownloadCtx;
+
+static size_t curl_stream_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
+{
+    CurlStreamDownloadCtx *ctx = (CurlStreamDownloadCtx *)userp;
+    if (!ctx || !ctx->fp) return 0;
+    if (ctx->stop_flag && *(ctx->stop_flag)) {
+        return 0; /* Abortar descarga inmediatamente si el usuario cambio de video */
+    }
+    size_t realsize = size * nmemb;
+    if (realsize == 0) return 0;
+    size_t written = fwrite(ptr, 1, realsize, ctx->fp);
+    if (written > 0) {
+        ctx->total += (unsigned int)written;
+        if (ctx->bytes_downloaded) {
+            *(ctx->bytes_downloaded) = ctx->total;
+        }
+        fflush(ctx->fp);
+    }
+    return written;
+}
+
+static int http_download_file_curl(const char *url, const char *dest_path,
+                                   volatile int *stop_flag,
+                                   volatile unsigned int *bytes_downloaded)
+{
+    FILE *fp = fopen(dest_path, "wb");
+    if (!fp) return -1;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        fclose(fp);
+        return -1;
+    }
+
+    CurlStreamDownloadCtx ctx;
+    ctx.fp = fp;
+    ctx.stop_flag = stop_flag;
+    ctx.bytes_downloaded = bytes_downloaded;
+    ctx.total = 0;
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+        "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+
+    curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada status=%ld bytes=%u", http_code, ctx.total);
+
+    curl_easy_cleanup(curl);
+    fclose(fp);
+    return (int)ctx.total;
+}
+
 int http_download_file(const char *url, const char *dest_path, volatile int *stop_flag, volatile unsigned int *bytes_downloaded)
 {
     int stream_tmpl;
@@ -222,6 +293,11 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
     static char chunk_buf[64 * 1024];
 
     if (!http_ready || !url || !dest_path) return -1;
+
+    if (strncmp(url, "https://", 8) == 0) {
+        vt_log(VT_LOG_INFO, "[HTTP] Descargando stream HTTPS directo con libcurl a %s", dest_path);
+        return http_download_file_curl(url, dest_path, stop_flag, bytes_downloaded);
+    }
 
     vt_log(VT_LOG_INFO, "[HTTP] Descargando stream continuo desde '%s' a %s", url, dest_path);
     fp = fopen(dest_path, "wb");

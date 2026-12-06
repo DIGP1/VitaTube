@@ -97,6 +97,66 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
                                        unsigned int capacity,
                                        unsigned int *out_count);
 
+/*
+ * Marca un video o Short como visto localmente (persistido en ux0:data/vitatube/watched_ids.txt)
+ * para que no vuelva a aparecer repetido en el feed de Shorts ni en Inicio.
+ */
+void innertube_mark_video_watched(const char *video_id);
+int innertube_is_video_watched(const char *video_id);
+
+/*
+ * Sesion de seguimiento de historial en tiempo real (videostatsPlaybackUrl + videostatsWatchtimeUrl).
+ * Permite reportar a Google el tiempo exacto visto y diferenciar Shorts (reel_item_watch / el=shortspage)
+ * de videos normales (el=detailpage).
+ */
+typedef struct {
+    char video_id[32];
+    char cpn[20];
+    char ptracking_url[1536];
+    char playback_url[1536];
+    char watchtime_url[1536];
+    unsigned int length_sec;
+    int is_short;
+    int valid;
+    int playback_sent;
+    unsigned int last_reported_sec;
+} InnerTubeWatchSession;
+
+InnerTubeStatus innertube_watch_init(AuthSession *session,
+                                     const char *video_id,
+                                     int is_short,
+                                     const char *hl,
+                                     const char *gl,
+                                     InnerTubeWatchSession *out_ws);
+
+void innertube_watch_ping(AuthSession *session,
+                          InnerTubeWatchSession *ws,
+                          unsigned int watched_sec,
+                          int is_final);
+
+/*
+ * Notifica a los servidores de Google/YouTube (InnerTube /player + videostatsPlaybackUrl)
+ * con el token OAuth 2.0 del usuario que el video/Short fue reproducido, para que quede
+ * registrado en el historial de reproduccion de su cuenta de Google.
+ */
+InnerTubeStatus innertube_report_watch(AuthSession *session,
+                                       const char *video_id,
+                                       const char *hl,
+                                       const char *gl);
+
+/*
+ * Respaldo directo en consola: extrae un enlace directo .mp4 (H.264 + AAC, itag 18/22)
+ * desde /youtubei/v1/player (clientes ANDROID_VR / IOS / TVHTML5_SIMPLY_EMBEDDED_PLAYER)
+ * cuando el VPS falla o devuelve 0 bytes.
+ */
+InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
+                                                const char *video_id,
+                                                unsigned int max_quality,
+                                                const char *hl,
+                                                const char *gl,
+                                                char *out_url,
+                                                size_t out_size);
+
 #ifdef __cplusplus
 }
 #endif

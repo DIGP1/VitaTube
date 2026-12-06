@@ -53,6 +53,9 @@ int youtube_get_comments(const char *video_id,
                          char *out_channel, unsigned int channel_sz,
                          char *out_avatar_url, unsigned int avatar_sz,
                          YoutubeComment *out_comments, unsigned int max_comments);
+void youtube_mark_video_watched(const char *video_id);
+int youtube_is_video_watched(const char *video_id);
+void youtube_report_watch(const char *video_id);
 
 int youtube_search(const char *query, char *response, unsigned int size);
 int youtube_suggestions(const char *query, char suggestions[][64], unsigned int max_count);
@@ -60,6 +63,7 @@ int youtube_streams(const char *video_id, char *response, unsigned int size);
 int youtube_select_stream(const char *json, char *url, unsigned int size,
                           unsigned int *quality);
 int youtube_get_stream_url(const char *video_id, char *url, unsigned int size);
+int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int size);
 int youtube_parse_videos(const char *json, YoutubeVideo *videos,
                          unsigned int capacity);
 int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,

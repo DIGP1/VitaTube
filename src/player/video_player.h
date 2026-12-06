@@ -47,6 +47,8 @@ void video_player_toggle_pause(void);
 void video_player_seek(int64_t delta_seconds);
 void video_player_seek_to(uint64_t target_ms);
 void video_player_set_volume(unsigned int volume); // 0 a 100
+void video_player_set_loop(int loop_enabled);
+void video_player_restart_from_buffer(void);
 
 /**
  * Informacion de estado

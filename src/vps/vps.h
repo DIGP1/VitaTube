@@ -9,7 +9,7 @@ extern "C" {
 
 /* Endpoint oficial del VPS en Oracle Cloud */
 #define VPS_ORACLE_URL   "http://vitatubeextractor.duckdns.org:9000/"
-#define VPS_FALLBACK_URL "http://vitatubeextractor.duckdns.org:9000/"
+#define VPS_FALLBACK_URL "http://147.224.168.110:9000/"
 
 /*
  * Envia un POST a http://vitatubeextractor.duckdns.org:9000/ con el payload:

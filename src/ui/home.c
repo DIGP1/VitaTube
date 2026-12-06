@@ -432,6 +432,11 @@ static void start_oauth_flow(void)
     }
 }
 
+static volatile int startup_worker_cancel = 0;
+static volatile int search_worker_cancel = 0;
+static volatile int subs_worker_cancel = 0;
+static volatile int history_worker_cancel = 0;
+
 static int search_worker(SceSize args, void *arg)
 {
     int result;
@@ -440,8 +445,12 @@ static int search_worker(SceSize args, void *arg)
     (void)arg;
     result = youtube_search_videos(search_worker_query, search_videos,
                                    ONLINE_VIDEO_CAPACITY);
+    if (search_worker_cancel || search_worker_state == -2) return 0;
+
     int sh_res = youtube_search_shorts(search_worker_query, home_shorts_videos,
-                                       HOME_SHORTS_CAPACITY);
+                                       HOME_SHORTS_SHELF_COLS);
+    if (search_worker_cancel || search_worker_state == -2) return 0;
+
     home_shorts_count = (sh_res > 0) ? (unsigned int)sh_res : 0;
     home_shorts_thumb_idx = 0;
     home_shorts_thumbs_done = (home_shorts_count == 0) ? 1 : 0;
@@ -453,11 +462,12 @@ static int search_worker(SceSize args, void *arg)
         search_video_count = 0;
         search_worker_state = -1;
     }
-    while (search_worker_state != -2) {
+    while (!search_worker_cancel && search_worker_state != -2) {
         if (search_worker_state == 3 && search_thumbnail_index < search_video_count) {
             int bytes = youtube_download_thumbnail(
                 &search_videos[search_thumbnail_index],
                 search_thumbnail_buffer, sizeof(search_thumbnail_buffer));
+            if (search_worker_cancel || search_worker_state == -2) break;
             search_thumbnail_bytes = bytes;
             search_worker_state = bytes > 0 ? 4 : 5;
         } else if (search_worker_state == 6 &&
@@ -466,6 +476,7 @@ static int search_worker(SceSize args, void *arg)
             int bytes = youtube_download_thumbnail(
                 &home_shorts_videos[home_shorts_thumb_idx],
                 search_thumbnail_buffer, sizeof(search_thumbnail_buffer));
+            if (search_worker_cancel || search_worker_state == -2) break;
             search_thumbnail_bytes = bytes;
             search_worker_state = bytes > 0 ? 7 : 8;
         } else {
@@ -493,16 +504,31 @@ static int startup_worker(SceSize args, void *arg)
         result = youtube_shorts(online_videos, ONLINE_VIDEO_CAPACITY);
     } else if (target_view == 0) {
         result = youtube_home(online_videos, ONLINE_VIDEO_CAPACITY);
-        int sh_res = youtube_shorts(home_shorts_videos, HOME_SHORTS_CAPACITY);
+        if (startup_worker_cancel || startup_worker_state == -2) return 0;
+        if (result > 0) {
+            loaded_feed_view = (int)target_view;
+            online_video_count = (unsigned int)result;
+        }
+        int sh_res = youtube_shorts(home_shorts_videos, HOME_SHORTS_SHELF_COLS);
+        if (startup_worker_cancel || startup_worker_state == -2) return 0;
         home_shorts_count = (sh_res > 0) ? (unsigned int)sh_res : 0;
         home_shorts_thumb_idx = 0;
         home_shorts_thumbs_done = (home_shorts_count == 0) ? 1 : 0;
     } else {
         result = youtube_trending(online_videos, ONLINE_VIDEO_CAPACITY);
-        int sh_res = youtube_shorts(home_shorts_videos, HOME_SHORTS_CAPACITY);
+        if (startup_worker_cancel || startup_worker_state == -2) return 0;
+        if (result > 0) {
+            loaded_feed_view = (int)target_view;
+            online_video_count = (unsigned int)result;
+        }
+        int sh_res = youtube_shorts(home_shorts_videos, HOME_SHORTS_SHELF_COLS);
+        if (startup_worker_cancel || startup_worker_state == -2) return 0;
         home_shorts_count = (sh_res > 0) ? (unsigned int)sh_res : 0;
         home_shorts_thumb_idx = 0;
         home_shorts_thumbs_done = (home_shorts_count == 0) ? 1 : 0;
+    }
+    if (startup_worker_cancel || startup_worker_state == -2) {
+        return 0;
     }
     if (result <= 0) {
         startup_worker_state = -1;
@@ -519,7 +545,7 @@ static int startup_worker(SceSize args, void *arg)
         return 0;
     }
     startup_worker_state = 3;
-    while (startup_worker_state != -2) {
+    while (!startup_worker_cancel && startup_worker_state != -2) {
         if (startup_worker_state == 3 &&
             startup_thumbnail_index < online_video_count) {
             vt_log(VT_LOG_DEBUG, "[Inicio] Descargando miniatura %u",
@@ -527,6 +553,7 @@ static int startup_worker(SceSize args, void *arg)
             startup_thumbnail_bytes = youtube_download_thumbnail(
                 &online_videos[startup_thumbnail_index],
                 startup_thumbnail_buffer, sizeof(startup_thumbnail_buffer));
+            if (startup_worker_cancel || startup_worker_state == -2) break;
             vt_log(VT_LOG_DEBUG, "[Inicio] Descarga terminada %u bytes=%d",
                    startup_thumbnail_index, startup_thumbnail_bytes);
             startup_worker_state = startup_thumbnail_bytes > 0 ? 4 : 5;
@@ -536,6 +563,7 @@ static int startup_worker(SceSize args, void *arg)
             startup_thumbnail_bytes = youtube_download_thumbnail(
                 &home_shorts_videos[home_shorts_thumb_idx],
                 startup_thumbnail_buffer, sizeof(startup_thumbnail_buffer));
+            if (startup_worker_cancel || startup_worker_state == -2) break;
             startup_worker_state = startup_thumbnail_bytes > 0 ? 7 : 8;
         } else {
             sceKernelDelayThread(15000);
@@ -547,17 +575,20 @@ static int startup_worker(SceSize args, void *arg)
 static void stop_startup_worker(void)
 {
     if (startup_thread >= 0) {
+        startup_worker_cancel = 1;
         startup_worker_state = -2;
         sceKernelWaitThreadEnd(startup_thread, NULL, NULL);
         sceKernelDeleteThread(startup_thread);
         startup_thread = -1;
     }
+    startup_worker_cancel = 0;
     startup_worker_state = 0;
 }
 
 static void start_startup_request(void)
 {
     stop_startup_worker();
+    startup_worker_cancel = 0;
     startup_worker_state = 1;
     startup_frame = 0;
     startup_thread = sceKernelCreateThread("VitaTubeStartup",
@@ -576,11 +607,13 @@ static void start_startup_request(void)
 static void start_search_request(void)
 {
     if (search_thread >= 0) {
+        search_worker_cancel = 1;
         search_worker_state = -2;
         sceKernelWaitThreadEnd(search_thread, NULL, NULL);
         sceKernelDeleteThread(search_thread);
         search_thread = -1;
     }
+    search_worker_cancel = 0;
     search_worker_state = 1;
     search_thumbnail_index = 0;
     loading_frame = 0;
@@ -605,6 +638,7 @@ static int subs_worker(SceSize args, void *arg)
     (void)arg;
 
     result = youtube_subscriptions(subs_videos, ONLINE_VIDEO_CAPACITY);
+    if (subs_worker_cancel || subs_worker_state == -2) return 0;
     if (result <= 0) {
         subs_worker_state = -1;
         subs_video_count = 0;
@@ -615,11 +649,12 @@ static int subs_worker(SceSize args, void *arg)
     subs_worker_state = 2;
     log_event("subs_loaded count=%u", subs_video_count);
 
-    while (subs_worker_state != -2) {
+    while (!subs_worker_cancel && subs_worker_state != -2) {
         if (subs_worker_state == 3 && subs_thumbnail_index < subs_video_count) {
             int bytes = youtube_download_thumbnail(
                 &subs_videos[subs_thumbnail_index],
                 subs_thumbnail_buffer, sizeof(subs_thumbnail_buffer));
+            if (subs_worker_cancel || subs_worker_state == -2) break;
             subs_thumbnail_bytes = bytes;
             subs_worker_state = bytes > 0 ? 4 : 5;
         } else {
@@ -637,11 +672,13 @@ static void start_subs_request(void)
         return;
     }
     if (subs_thread >= 0) {
+        subs_worker_cancel = 1;
         subs_worker_state = -2;
         sceKernelWaitThreadEnd(subs_thread, NULL, NULL);
         sceKernelDeleteThread(subs_thread);
         subs_thread = -1;
     }
+    subs_worker_cancel = 0;
     subs_worker_state = 1;
     subs_thread = sceKernelCreateThread("VitaTubeSubs", subs_worker,
                                         0x10000100, 256 * 1024, 0, 0, NULL);
@@ -697,7 +734,7 @@ static int history_worker(SceSize args, void *arg)
     (void)args;
     (void)arg;
 
-    while (history_worker_state != -2) {
+    while (!history_worker_cancel && history_worker_state != -2) {
         if (history_worker_state == 3) {
             unsigned int hcnt = history_count();
             if (history_thumbnail_index < hcnt && history_thumbnail_index < ONLINE_VIDEO_CAPACITY) {
@@ -705,6 +742,7 @@ static int history_worker(SceSize args, void *arg)
                 if (hv && hv->id[0]) {
                     int bytes = youtube_download_thumbnail(
                         hv, history_thumbnail_buffer, sizeof(history_thumbnail_buffer));
+                    if (history_worker_cancel || history_worker_state == -2) break;
                     history_thumbnail_bytes = bytes;
                     history_worker_state = bytes > 0 ? 4 : 5;
                 } else {
@@ -798,6 +836,9 @@ static int shorts_meta_worker(SceSize args, void *arg)
     memset(temp_comments, 0, sizeof(temp_comments));
     shorts_meta_avatar_bytes = 0;
 
+    /* Notificar a Google InnerTube que el video/Short se esta reproduciendo con la cuenta OAuth */
+    youtube_report_watch(shorts_meta_video_id);
+
     int cnt = youtube_get_comments(shorts_meta_video_id,
                                    ch_buf, sizeof(ch_buf),
                                    av_url, sizeof(av_url),
@@ -882,7 +923,9 @@ static void start_short_playback(unsigned int idx)
     shorts_meta_state = 0;
 
     history_add(v);
+    youtube_mark_video_watched(v->id);
     video_player_close();
+    video_player_set_loop(1);
     free_author_avatar_texture();
 
     if (player_thread >= 0) {
@@ -953,8 +996,10 @@ static void open_player_for_video(const YoutubeVideo *video)
 {
     if (!video) return;
     history_add(video);
+    youtube_mark_video_watched(video->id);
 
     video_player_close();
+    video_player_set_loop(0);
 
     if (player_thread >= 0) {
         player_state = -2;
@@ -1034,6 +1079,7 @@ static void update_player(void)
                     strcmp(online_videos[shorts_index].id, shorts_meta_video_id) == 0) {
                     snprintf(online_videos[shorts_index].channel,
                              sizeof(online_videos[shorts_index].channel), "%s", shorts_meta_channel);
+                    history_add(&online_videos[shorts_index]);
                 }
             }
             if (shorts_meta_avatar_bytes > 64) {
@@ -1801,6 +1847,16 @@ static vita2d_texture *find_history_card_texture(unsigned int video_index, const
         strcmp(history_thumb_ids[video_index], hv->id) == 0) {
         return history_thumbnails[video_index];
     }
+    for (unsigned int i = 0; i < ONLINE_VIDEO_CAPACITY; i++) {
+        if (history_thumbnails[i] && strcmp(history_thumb_ids[i], hv->id) == 0) {
+            return history_thumbnails[i];
+        }
+    }
+    for (unsigned int i = 0; i < home_shorts_count && i < ONLINE_VIDEO_CAPACITY; i++) {
+        if (home_shorts_thumbnails[i] && strcmp(home_shorts_videos[i].id, hv->id) == 0) {
+            return home_shorts_thumbnails[i];
+        }
+    }
     for (unsigned int i = 0; i < online_video_count; i++) {
         if (online_thumbnails[i] && strcmp(online_videos[i].id, hv->id) == 0) {
             return online_thumbnails[i];
@@ -2402,6 +2458,26 @@ static void draw_search_view(void)
               "Cruceta: Navegar   X: Seleccionar   CUADRADO: Borrar   START: Buscar   TRIANGULO: Volver");
 }
 
+static void advance_to_next_short(void)
+{
+    if (online_video_count == 0) return;
+    if (shorts_index + 1 < online_video_count) {
+        start_short_playback(shorts_index + 1);
+        status_message = "Siguiente Short";
+    } else if (startup_worker_state != 1) {
+        video_player_close();
+        stop_startup_worker();
+        clear_thumbnails(online_thumbnails);
+        online_video_count = 0;
+        shorts_index = 0;
+        shorts_playing_index = -1;
+        shorts_show_comments = 0;
+        s_phone_ui_dirty = 1;
+        status_message = "Cargando mas Shorts...";
+        start_startup_request();
+    }
+}
+
 static void switch_to_sidebar_view(unsigned int new_view)
 {
     unsigned int prev_view = active_view;
@@ -2420,6 +2496,31 @@ static void switch_to_sidebar_view(unsigned int new_view)
     content_offset = 0;
     selected_row = 0;
     selected_column = 0;
+
+    if (new_view == 1 && loaded_feed_view == 1 && online_video_count > 0) {
+        /* Filtrar cualquier Short que ya haya sido visto antes de volver a mostrar el feed */
+        unsigned int write_idx = 0;
+        for (unsigned int i = 0; i < online_video_count; i++) {
+            if (!youtube_is_video_watched(online_videos[i].id)) {
+                if (write_idx != i) {
+                    online_videos[write_idx] = online_videos[i];
+                    online_thumbnails[write_idx] = online_thumbnails[i];
+                    online_thumbnails[i] = NULL;
+                }
+                write_idx++;
+            } else if (online_thumbnails[i]) {
+                vita2d_wait_rendering_done();
+                vita2d_free_texture(online_thumbnails[i]);
+                online_thumbnails[i] = NULL;
+            }
+        }
+        online_video_count = write_idx;
+        shorts_index = 0;
+        shorts_playing_index = -1;
+        if (online_video_count < 4) {
+            online_video_count = 0;
+        }
+    }
 
     if (new_view == 0 || new_view == 1 || new_view == 2) {
         if (loaded_feed_view != (int)new_view || online_video_count == 0) {
@@ -3329,14 +3430,9 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             return;
         }
 
-        /* Repetir o pasar al siguiente cuando el Short termina */
+        /* Cuando el Short termina de reproducirse, repetir desde el principio usando el buffer ya descargado */
         if (video_player_get_status() == VPLAYER_COMPLETED) {
-            if (youtube_autoplay() && online_video_count > 0) {
-                unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                start_short_playback(next_idx);
-            } else {
-                video_player_seek_to(0);
-            }
+            video_player_restart_from_buffer();
         }
 
         if (shorts_show_comments) {
@@ -3401,9 +3497,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
         if (pressed & btn_next_short) {
             if (online_video_count > 0) {
                 audio_play_nav();
-                unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                start_short_playback(next_idx);
-                status_message = "Siguiente Short";
+                advance_to_next_short();
             }
             return;
         }
@@ -3633,8 +3727,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                         shorts_swipe_handled = 1;
                         if (online_video_count > 0) {
                             audio_play_nav();
-                            unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                            start_short_playback(next_idx);
+                            advance_to_next_short();
                         }
                     } else if (dpy > 50) {
                         shorts_swipe_handled = 1;
@@ -3716,8 +3809,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                     /* Boton flecha abajo (Siguiente Short) a la derecha */
                     if (online_video_count > 0) {
                         audio_play_nav();
-                        unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                        start_short_playback(next_idx);
+                        advance_to_next_short();
                     }
                     shorts_swipe_handled = 1;
                 } else if (tx >= 384 && tx <= 426 && ty >= 16 && ty <= 56) {
@@ -3733,9 +3825,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                     shorts_swipe_handled = 1;
                     if (online_video_count > 0) {
                         audio_play_nav();
-                        unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                        start_short_playback(next_idx);
-                        status_message = "Siguiente Short";
+                        advance_to_next_short();
                     }
                 } else if (dy > 36) {
                     /* Deslizamiento de arriba hacia abajo -> Short anterior */
@@ -3776,8 +3866,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             if (previous_back_touch_y >= 0) {
                 int delta_back_y = back_y - previous_back_touch_y;
                 if (delta_back_y < -80 && online_video_count > 0) {
-                    unsigned int next_idx = (shorts_index + 1 < online_video_count) ? (shorts_index + 1) : 0;
-                    start_short_playback(next_idx);
+                    advance_to_next_short();
                     audio_play_nav();
                     previous_back_touch_y = back_y;
                 } else if (delta_back_y > 80 && online_video_count > 0 && shorts_index > 0) {
@@ -5796,24 +5885,28 @@ void home_shutdown(void)
         suggestions_thread = -1;
     }
     if (startup_thread >= 0) {
+        startup_worker_cancel = 1;
         startup_worker_state = -2;
         sceKernelWaitThreadEnd(startup_thread, NULL, NULL);
         sceKernelDeleteThread(startup_thread);
         startup_thread = -1;
     }
     if (search_thread >= 0) {
+        search_worker_cancel = 1;
         search_worker_state = -2;
         sceKernelWaitThreadEnd(search_thread, NULL, NULL);
         sceKernelDeleteThread(search_thread);
         search_thread = -1;
     }
     if (subs_thread >= 0) {
+        subs_worker_cancel = 1;
         subs_worker_state = -2;
         sceKernelWaitThreadEnd(subs_thread, NULL, NULL);
         sceKernelDeleteThread(subs_thread);
         subs_thread = -1;
     }
     if (history_thread >= 0) {
+        history_worker_cancel = 1;
         history_worker_state = -2;
         sceKernelWaitThreadEnd(history_thread, NULL, NULL);
         sceKernelDeleteThread(history_thread);

@@ -766,6 +766,18 @@ int youtube_select_stream(const char *json, char *url, unsigned int size,
     return (int)length;
 }
 
+int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int size)
+{
+    if (!video_id || !url || size == 0) return -1;
+    unsigned int q = max_quality > 0 ? max_quality : 720;
+    if (innertube_extract_direct_stream(&s_oauth_session, video_id, q,
+                                        "es", region_code, url, (size_t)size) == IT_OK &&
+        url[0] != '\0') {
+        return 0;
+    }
+    return -1;
+}
+
 int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
 {
     if (!video_id || !url || size == 0) return -1;
@@ -797,7 +809,13 @@ int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
         return 0;
     }
 
-    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream desde el VPS");
+    /* Respaldo directo con InnerTube (ANDROID_VR / IOS) si el VPS no responde */
+    if (youtube_get_direct_stream_url(video_id, url, size) == 0) {
+        vt_log(VT_LOG_INFO, "[YouTube] Stream directo MP4 obtenido desde InnerTube local");
+        return 0;
+    }
+
+    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream desde el VPS ni respaldo directo");
     return -1;
 }
 
@@ -959,6 +977,21 @@ int youtube_get_comments(const char *video_id,
     }
 
     return (int)count;
+}
+
+void youtube_mark_video_watched(const char *video_id)
+{
+    innertube_mark_video_watched(video_id);
+}
+
+int youtube_is_video_watched(const char *video_id)
+{
+    return innertube_is_video_watched(video_id);
+}
+
+void youtube_report_watch(const char *video_id)
+{
+    innertube_report_watch(&s_oauth_session, video_id, "es", region_code);
 }
 
 int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
