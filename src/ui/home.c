@@ -1334,6 +1334,7 @@ static void update_player(void)
         status_message = "Reproduciendo video";
         log_event("player_stream video=%s quality=%up",
                   player_video_id, player_quality);
+        video_player_set_video_id(player_video_id);
         if (video_player_open(player_url) < 0) {
             const char *verr = video_player_get_error();
             snprintf(player_error_msg, sizeof(player_error_msg), "%s",

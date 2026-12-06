@@ -13,7 +13,7 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroo
 
 set(VITA_APP_NAME "VitaTube")
 set(VITA_TITLEID "VTTB00001")
-set(VITA_VERSION "01.00")
+set(VITA_VERSION "02.10")
 
 add_executable(${PROJECT_NAME}
     src/main.c

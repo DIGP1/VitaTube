@@ -778,20 +778,16 @@ int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int 
     return -1;
 }
 
-int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
+int youtube_get_vps_stream_url(const char *video_id, char *url, unsigned int size)
 {
     if (!video_id || !url || size == 0) return -1;
 
-    /*
-     * Modulo 3: Reproduccion delegada al VPS en Oracle Cloud (http://147.224.168.110:9000/)
-     * Si la calidad configurada es 720p (por defecto), usamos directamente get_video_url_from_vps().
-     */
     if (max_quality == 720 || max_quality == 0) {
         char *vps_url = get_video_url_from_vps(video_id);
         if (vps_url) {
             snprintf(url, size, "%s", vps_url);
             free(vps_url);
-            vt_log(VT_LOG_INFO, "[YouTube] Stream 720p H.264 obtenido desde VPS Oracle Cloud");
+            vt_log(VT_LOG_INFO, "[YouTube] Stream 720p H.264 obtenido desde VPS (respaldo)");
             return 0;
         }
     }
@@ -800,22 +796,41 @@ int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
     snprintf(q_str, sizeof(q_str), "%u", max_quality > 0 ? max_quality : 720);
 
     if (vps_get_video_url_quality(video_id, q_str, url, size) == 0 && url[0] != '\0') {
-        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp H.264 obtenido desde VPS", q_str);
+        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp H.264 obtenido desde VPS (respaldo)", q_str);
         return 0;
     }
 
     if (stream_api_get_url_quality(video_id, url, size, q_str) == 0 && url[0] != '\0') {
-        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp obtenido exitosamente de StreamAPI", q_str);
+        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp obtenido exitosamente de StreamAPI (respaldo)", q_str);
         return 0;
     }
 
-    /* Respaldo directo con InnerTube (ANDROID_VR / IOS) si el VPS no responde */
+    return -1;
+}
+
+int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
+{
+    if (!video_id || !url || size == 0) return -1;
+
+    /*
+     * Arquitectura Hibrida:
+     * 1. Primero intentar extraccion DIRECTA desde YouTube (ANDROID_VR / IOS) usando
+     *    la IP Wi-Fi del usuario para no saturar el VPS y escalar a muchos usuarios.
+     */
     if (youtube_get_direct_stream_url(video_id, url, size) == 0) {
-        vt_log(VT_LOG_INFO, "[YouTube] Stream directo MP4 obtenido desde InnerTube local");
+        vt_log(VT_LOG_INFO, "[YouTube] Modo Hibrido: Stream directo MP4 obtenido de YouTube (sin usar VPS)");
         return 0;
     }
 
-    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream desde el VPS ni respaldo directo");
+    /*
+     * 2. Respaldo automatico con el VPS (para directos en vivo, videos restringidos o sin MP4 directo).
+     */
+    vt_log(VT_LOG_INFO, "[YouTube] Modo Hibrido: Extraccion directa no disponible, usando VPS de respaldo...");
+    if (youtube_get_vps_stream_url(video_id, url, size) == 0) {
+        return 0;
+    }
+
+    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream ni directo ni desde el VPS");
     return -1;
 }
 

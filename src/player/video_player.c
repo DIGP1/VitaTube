@@ -25,7 +25,8 @@
 #include <sys/stat.h>
 
 #define CACHE_STREAM_PATH "ux0:data/VitaTube/stream.mp4"
-#define INITIAL_BUFFER_BYTES (1536 * 1024) /* 1.5 MB de buffer para inicio inmediato */
+#define INITIAL_BUFFER_BYTES (768 * 1024) /* 768 KB de buffer para inicio casi inmediato */
+#define INITIAL_BUFFER_BYTES_HLS (256 * 1024) /* 256 KB para directos HLS MPEG-TS (arranque en ~2-3s) */
 
 typedef enum PlayerStage {
     PLAYER_STAGE_IDLE = 0,
@@ -48,6 +49,7 @@ static mpv_render_param s_render_params[3];
 static VideoPlayerStatus s_status = VPLAYER_IDLE;
 static PlayerStage s_stage = PLAYER_STAGE_IDLE;
 static char s_current_url[4096] = {0};
+static char s_current_video_id[32] = {0};
 static char s_error_msg[160] = {0};
 static char s_mpv_fatal_err[160] = {0};
 static char s_notice_msg[96] = {0};
@@ -151,7 +153,37 @@ static int64_t vts_read_fn(void *cookie, char *buf, uint64_t nbytes)
 
         unsigned int avail_bytes = s_bytes_downloaded;
         if (pos < (int64_t)avail_bytes) {
-            break;
+            lock_io();
+            if (s_reader_fd < 0) {
+                s_reader_fd = sceIoOpen(CACHE_STREAM_PATH, SCE_O_RDONLY, 0);
+                if (s_reader_fd < 0) {
+                    unlock_io();
+                    return -1;
+                }
+            }
+
+            int64_t avail = (int64_t)s_bytes_downloaded - s_read_pos;
+            if (avail > 0) {
+                size_t to_read = (nbytes < (uint64_t)avail) ? (size_t)nbytes : (size_t)avail;
+                if (sceIoLseek(s_reader_fd, (SceOff)s_read_pos, SCE_SEEK_SET) < 0) {
+                    unlock_io();
+                    return -1;
+                }
+                int r = sceIoRead(s_reader_fd, buf, to_read);
+                if (r > 0) {
+                    s_read_pos += (int64_t)r;
+                    unlock_io();
+                    return (int64_t)r;
+                }
+                unlock_io();
+                if (r < 0) return -1;
+                /* Si r == 0 y aun descargando, esperar a que el SO haga flush y reintentar */
+                if (s_download_completed) return 0;
+                if (s_download_stop) return -1;
+                sceKernelDelayThread(15 * 1000);
+                continue;
+            }
+            unlock_io();
         }
         if (s_download_completed) {
             if (s_download_result <= 0 || avail_bytes == 0) {
@@ -164,37 +196,6 @@ static int64_t vts_read_fn(void *cookie, char *buf, uint64_t nbytes)
         }
         sceKernelDelayThread(15 * 1000); /* 15 ms */
     }
-
-    lock_io();
-    if (s_reader_fd < 0) {
-        s_reader_fd = sceIoOpen(CACHE_STREAM_PATH, SCE_O_RDONLY, 0);
-        if (s_reader_fd < 0) {
-            unlock_io();
-            return -1;
-        }
-    }
-
-    int64_t avail = (int64_t)s_bytes_downloaded - s_read_pos;
-    if (avail <= 0) {
-        unlock_io();
-        return 0;
-    }
-
-    size_t to_read = (nbytes < (uint64_t)avail) ? (size_t)nbytes : (size_t)avail;
-
-    if (sceIoLseek(s_reader_fd, (SceOff)s_read_pos, SCE_SEEK_SET) < 0) {
-        unlock_io();
-        return -1;
-    }
-    int r = sceIoRead(s_reader_fd, buf, to_read);
-    if (r > 0) {
-        s_read_pos += (int64_t)r;
-        unlock_io();
-        return (int64_t)r;
-    }
-    unlock_io();
-
-    return (r < 0) ? -1 : 0;
 }
 
 static int64_t vts_seek_fn(void *cookie, int64_t offset)
@@ -243,7 +244,13 @@ static int vts_open_fn(void *user_data, char *uri, mpv_stream_cb_info *info)
     (void)uri;
     info->cookie = NULL;
     info->read_fn = vts_read_fn;
-    info->seek_fn = vts_seek_fn;
+    /*
+     * Mientras la descarga progresiva sigue en curso, declarar el stream como
+     * NO-seekable (seek_fn = NULL) para que libavformat/mov empiece a reproducir
+     * inmediatamente tras leer el atomo 'moov' sin intentar saltar al final de 'mdat'.
+     * Cuando la descarga ya termino (ej. loop local o video corto), habilitamos seek completo.
+     */
+    info->seek_fn = s_download_completed ? vts_seek_fn : NULL;
     info->size_fn = vts_size_fn;
     info->close_fn = vts_close_fn;
     info->cancel_fn = NULL;
@@ -308,22 +315,40 @@ static int downloader_thread(SceSize args, void *arg)
                                    &s_download_stop, &s_bytes_downloaded);
 
     /*
-     * Si el VPS devolvio 0 bytes (por ejemplo, yt-dlp desactualizado o bloqueo de WARP en el VPS),
-     * extraer automaticamente el stream MP4 directo desde InnerTube (ANDROID_VR / IOS) en la Vita.
+     * Respaldo Hibrido Bidireccional:
+     * - Si el enlace directo de YouTube (https://) fallo o dio 403/0 bytes -> caer automaticamente al VPS.
+     * - Si el enlace del VPS (http://) fallo o dio 0 bytes -> caer automaticamente a extraccion directa.
      */
     if (total < 10000 && !s_download_stop) {
         char vid_id[32] = {0};
-        if (extract_video_id_from_stream_url(s_current_url, vid_id, sizeof(vid_id)) == 0) {
-            vt_log(VT_LOG_WARN,
-                   "[VideoPlayer] Stream del VPS devolvio %d bytes; activando extraccion directa InnerTube para %s...",
-                   total, vid_id);
-            static char direct_url[4096];
-            direct_url[0] = '\0';
-            if (youtube_get_direct_stream_url(vid_id, direct_url, sizeof(direct_url)) == 0 &&
-                direct_url[0] != '\0' && !s_download_stop) {
+        if (s_current_video_id[0] != '\0') {
+            snprintf(vid_id, sizeof(vid_id), "%s", s_current_video_id);
+        } else {
+            extract_video_id_from_stream_url(s_current_url, vid_id, sizeof(vid_id));
+        }
+
+        if (vid_id[0] != '\0') {
+            static char fallback_url[4096];
+            fallback_url[0] = '\0';
+            int is_direct = (strncmp(s_current_url, "https://", 8) == 0);
+            int got_fb = -1;
+
+            if (is_direct) {
+                vt_log(VT_LOG_WARN,
+                       "[VideoPlayer] Descarga directa de YouTube devolvio %d bytes; activando respaldo VPS para %s...",
+                       total, vid_id);
+                got_fb = youtube_get_vps_stream_url(vid_id, fallback_url, sizeof(fallback_url));
+            } else {
+                vt_log(VT_LOG_WARN,
+                       "[VideoPlayer] Stream del VPS devolvio %d bytes; activando extraccion directa InnerTube para %s...",
+                       total, vid_id);
+                got_fb = youtube_get_direct_stream_url(vid_id, fallback_url, sizeof(fallback_url));
+            }
+
+            if (got_fb == 0 && fallback_url[0] != '\0' && !s_download_stop) {
                 s_bytes_downloaded = 0;
                 remove(CACHE_STREAM_PATH);
-                total = http_download_file(direct_url, CACHE_STREAM_PATH,
+                total = http_download_file(fallback_url, CACHE_STREAM_PATH,
                                            &s_download_stop, &s_bytes_downloaded);
             }
         }
@@ -773,6 +798,15 @@ void video_player_set_loop(int loop_enabled)
     s_loop_enabled = (loop_enabled != 0);
 }
 
+void video_player_set_video_id(const char *video_id)
+{
+    if (video_id && video_id[0]) {
+        snprintf(s_current_video_id, sizeof(s_current_video_id), "%s", video_id);
+    } else {
+        s_current_video_id[0] = '\0';
+    }
+}
+
 void video_player_restart_from_buffer(void)
 {
     if (!s_mpv || s_bytes_downloaded == 0) return;
@@ -858,8 +892,15 @@ void video_player_update(void)
     }
 
     /* 1. Comprobar si alcanzamos el buffer inicial o fin de descarga para iniciar reproducción */
+    unsigned int start_threshold = INITIAL_BUFFER_BYTES;
+    if (strstr(s_current_url, ".m3u8") != NULL ||
+        strstr(s_current_url, "/hls_variant/") != NULL ||
+        strstr(s_current_url, "/hls_playlist/") != NULL) {
+        start_threshold = INITIAL_BUFFER_BYTES_HLS;
+    }
+
     if (s_stage == PLAYER_STAGE_DOWNLOADING &&
-        (s_bytes_downloaded >= INITIAL_BUFFER_BYTES || s_download_completed)) {
+        (s_bytes_downloaded >= start_threshold || s_download_completed)) {
 
         if (s_download_completed && (s_download_result <= 0 || s_bytes_downloaded < 10000)) {
             vt_log(VT_LOG_ERROR, "[VideoPlayer] Fallo en descarga: ret=%d bytes=%u",
