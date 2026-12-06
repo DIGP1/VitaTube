@@ -2,6 +2,7 @@
 #include "http.h"
 #include "log.h"
 #include "../audio.h"
+#include "../youtube/youtube.h"
 
 #include <mpv/client.h>
 #include <mpv/render.h>
@@ -65,6 +66,7 @@ static uint64_t s_current_time_ms = 0;
 static uint64_t s_duration_ms = 0;
 static uint64_t s_pending_seek_ms = 0;
 static unsigned int s_current_volume = 80;
+static int s_loop_enabled = 0;
 
 /* Hilo de descarga progresiva */
 static SceUID s_download_thread_id = -1;
@@ -263,6 +265,37 @@ static void on_mpv_render_update(void *ctx)
     s_redraw_needed = 1;
 }
 
+static int extract_video_id_from_stream_url(const char *url, char *out_id, size_t id_sz)
+{
+    if (!url || !out_id || id_sz < 12) return -1;
+    out_id[0] = '\0';
+
+    const char *p = strstr(url, "/stream/");
+    if (p) {
+        p += 8;
+        size_t i = 0;
+        while (p[i] && p[i] != '.' && p[i] != '?' && p[i] != '/' && i + 1 < id_sz) {
+            out_id[i] = p[i];
+            i++;
+        }
+        out_id[i] = '\0';
+        if (strlen(out_id) == 11) return 0;
+    }
+
+    p = strstr(url, "v=");
+    if (p) {
+        p += 2;
+        size_t i = 0;
+        while (p[i] && p[i] != '&' && p[i] != '?' && p[i] != '/' && i + 1 < id_sz) {
+            out_id[i] = p[i];
+            i++;
+        }
+        out_id[i] = '\0';
+        if (strlen(out_id) == 11) return 0;
+    }
+    return -1;
+}
+
 static int downloader_thread(SceSize args, void *arg)
 {
     (void)args;
@@ -273,6 +306,29 @@ static int downloader_thread(SceSize args, void *arg)
 
     int total = http_download_file(s_current_url, CACHE_STREAM_PATH,
                                    &s_download_stop, &s_bytes_downloaded);
+
+    /*
+     * Si el VPS devolvio 0 bytes (por ejemplo, yt-dlp desactualizado o bloqueo de WARP en el VPS),
+     * extraer automaticamente el stream MP4 directo desde InnerTube (ANDROID_VR / IOS) en la Vita.
+     */
+    if (total < 10000 && !s_download_stop) {
+        char vid_id[32] = {0};
+        if (extract_video_id_from_stream_url(s_current_url, vid_id, sizeof(vid_id)) == 0) {
+            vt_log(VT_LOG_WARN,
+                   "[VideoPlayer] Stream del VPS devolvio %d bytes; activando extraccion directa InnerTube para %s...",
+                   total, vid_id);
+            static char direct_url[4096];
+            direct_url[0] = '\0';
+            if (youtube_get_direct_stream_url(vid_id, direct_url, sizeof(direct_url)) == 0 &&
+                direct_url[0] != '\0' && !s_download_stop) {
+                s_bytes_downloaded = 0;
+                remove(CACHE_STREAM_PATH);
+                total = http_download_file(direct_url, CACHE_STREAM_PATH,
+                                           &s_download_stop, &s_bytes_downloaded);
+            }
+        }
+    }
+
     s_download_result = total;
     s_download_completed = 1;
 
@@ -310,6 +366,7 @@ static int ensure_mpv_initialized(void)
         mpv_set_option_string(s_mpv, "demuxer-lavf-analyzeduration", "1.5");
         mpv_set_option_string(s_mpv, "demuxer-lavf-probescore", "24");
         mpv_set_option_string(s_mpv, "keep-open", "yes");
+        mpv_set_option_string(s_mpv, "keepaspect", "no");
         /* Desactivar OSD y subtitulos internos de libmpv (evita crash GXM/libass al hacer seek) */
         mpv_set_option_string(s_mpv, "osd-level", "0");
         mpv_set_option_string(s_mpv, "osd-bar", "no");
@@ -518,7 +575,7 @@ int video_player_open(const char *stream_url)
     s_download_thread_id = sceKernelCreateThread("VitaTubeDownloader",
                                                  downloader_thread,
                                                  0x10000100,
-                                                 64 * 1024,
+                                                 256 * 1024,
                                                  0, 0, NULL);
     if (s_download_thread_id >= 0) {
         sceKernelStartThread(s_download_thread_id, 0, NULL);
@@ -541,6 +598,9 @@ void video_player_close(void)
     }
 
     if (s_mpv) {
+        int pause_flag = 0;
+        mpv_set_property_string(s_mpv, "pause", "no");
+        mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
         const char *cmd[] = {"stop", NULL};
         mpv_command(s_mpv, cmd);
     }
@@ -708,6 +768,38 @@ void video_player_set_volume(unsigned int volume)
     }
 }
 
+void video_player_set_loop(int loop_enabled)
+{
+    s_loop_enabled = (loop_enabled != 0);
+}
+
+void video_player_restart_from_buffer(void)
+{
+    if (!s_mpv || s_bytes_downloaded == 0) return;
+
+    vt_log(VT_LOG_INFO, "[VideoPlayer] Reiniciando reproduccion desde buffer local (%u bytes)...",
+           s_bytes_downloaded);
+
+    lock_io();
+    s_read_pos = 0;
+    unlock_io();
+
+    s_current_time_ms = 0;
+    s_has_queued_seek = 0;
+    s_seek_debounce_frames = 0;
+    s_seek_grace_frames = 25;
+
+    int pause_flag = 0;
+    mpv_set_property_string(s_mpv, "pause", "no");
+    mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+
+    const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
+    if (mpv_command(s_mpv, cmd) >= 0) {
+        s_status = VPLAYER_PLAYING;
+        s_stage = PLAYER_STAGE_PLAYING;
+    }
+}
+
 VideoPlayerStatus video_player_get_status(void)
 {
     return s_status;
@@ -788,6 +880,7 @@ void video_player_update(void)
         char vol_str[32];
         snprintf(vol_str, sizeof(vol_str), "%u", s_current_volume);
         mpv_set_property_string(s_mpv, "volume", vol_str);
+        mpv_set_property_string(s_mpv, "pause", "no");
 
         const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
         int err = mpv_command(s_mpv, cmd);
@@ -839,13 +932,18 @@ void video_player_update(void)
                 }
                 break;
             }
-            case MPV_EVENT_FILE_LOADED:
+            case MPV_EVENT_FILE_LOADED: {
                 vt_log(VT_LOG_INFO, "[VideoPlayer] MPV_EVENT_FILE_LOADED exitoso");
                 log_mem_stats("file_loaded");
+                int pause_flag = 0;
+                mpv_set_property_string(s_mpv, "pause", "no");
+                mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
                 s_file_loaded = 1;
+                s_stage = PLAYER_STAGE_PLAYING;
                 s_status = VPLAYER_PLAYING;
                 s_pending_seek_ms = 0;
                 break;
+            }
             case MPV_EVENT_END_FILE: {
                 mpv_event_end_file *end_event = (mpv_event_end_file *)event->data;
                 vt_log(VT_LOG_INFO, "[VideoPlayer] MPV_EVENT_END_FILE (reason=%d, error=%d)",
@@ -856,6 +954,8 @@ void video_player_update(void)
                         set_player_error(s_mpv_fatal_err);
                     } else if (!s_file_loaded || !s_has_rendered_frame) {
                         set_player_error("El stream no contiene video valido o se corto");
+                    } else if (s_loop_enabled && s_bytes_downloaded > 0) {
+                        video_player_restart_from_buffer();
                     } else {
                         s_status = VPLAYER_COMPLETED;
                         s_stage = PLAYER_STAGE_FINISHED;
@@ -911,6 +1011,13 @@ void video_player_update(void)
             } else if (!s_has_rendered_frame || (s_download_completed && s_download_result <= 0)) {
                 set_player_error("El stream no contiene video valido o se corto");
                 return;
+            } else if (s_loop_enabled && s_bytes_downloaded > 0) {
+                video_player_restart_from_buffer();
+                return;
+            } else {
+                s_status = VPLAYER_COMPLETED;
+                s_stage = PLAYER_STAGE_FINISHED;
+                return;
             }
         }
 
@@ -959,5 +1066,23 @@ void video_player_draw(int x, int y, int width, int height)
         float scale_x = (float)width / 960.0f;
         float scale_y = (float)height / 544.0f;
         vita2d_draw_texture_scale(s_render_texture, (float)x, (float)y, scale_x, scale_y);
+    }
+}
+
+void video_player_draw_rotated(int clockwise)
+{
+    vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(0, 0, 0, 255));
+
+    if (s_has_rendered_frame && s_render_texture) {
+        float scale_x = 544.0f / 960.0f;
+        float scale_y = 960.0f / 544.0f;
+        float angle = clockwise ? 1.5707963f : -1.5707963f;
+        vita2d_draw_texture_scale_rotate_hotspot(
+            s_render_texture,
+            480.0f, 272.0f,
+            scale_x, scale_y,
+            angle,
+            480.0f, 272.0f
+        );
     }
 }

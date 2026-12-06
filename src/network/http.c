@@ -1,8 +1,12 @@
 #include "http.h"
 #include "log.h"
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/net/http.h>
 #include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/libssl.h>
 #include <psp2/sysmodule.h>
+#include <curl/curl.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -10,29 +14,46 @@
 
 static int http_ready;
 static int http_template;
+static SceUID s_http_mutex = -1;
 
 int http_init(void)
 {
     SceNetInitParam net_param;
     static unsigned char net_memory[256 * 1024];
 
+    if (s_http_mutex < 0) {
+        s_http_mutex = sceKernelCreateMutex("VitaTubeHttpMutex", 0, 0, NULL);
+    }
+
     memset(&net_param, 0, sizeof(net_param));
     net_param.memory = net_memory;
     net_param.size = sizeof(net_memory);
     net_param.flags = 0;
 
-    if (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0 ||
-        sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP) < 0 ||
-        sceSysmoduleLoadModule(SCE_SYSMODULE_HTTPS) < 0 ||
-        sceNetInit(&net_param) < 0 ||
-        sceHttpInit(128 * 1024) < 0) {
+    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_SSL);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_HTTPS);
+
+    if (sceNetInit(&net_param) < 0) {
         return -1;
     }
+    sceNetCtlInit();
+    sceSslInit(300 * 1024);
+    if (sceHttpInit(256 * 1024) < 0) {
+        sceNetTerm();
+        return -1;
+    }
+
+    curl_global_init(CURL_GLOBAL_ALL);
 
     http_template = sceHttpCreateTemplate(BROWSER_USER_AGENT,
                                            SCE_HTTP_VERSION_1_1, 0);
     if (http_template < 0) {
+        curl_global_cleanup();
         sceHttpTerm();
+        sceSslTerm();
+        sceNetCtlTerm();
         sceNetTerm();
         return -1;
     }
@@ -55,10 +76,13 @@ static int http_request(const char *url, const char *method, const char *body,
         return -1;
     }
 
+    if (s_http_mutex >= 0) sceKernelLockMutex(s_http_mutex, 1, NULL);
+
     vt_log(VT_LOG_DEBUG, "[HTTP] %s %s", method, url);
     connection = sceHttpCreateConnectionWithURL(http_template, url, 0);
     if (connection < 0) {
         vt_log(VT_LOG_ERROR, "[HTTP] Error creando conexion: %d", connection);
+        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
         return connection;
     }
     request = sceHttpCreateRequestWithURL(connection,
@@ -70,6 +94,7 @@ static int http_request(const char *url, const char *method, const char *body,
     if (request < 0) {
         vt_log(VT_LOG_ERROR, "[HTTP] Error creando request: %d", request);
         sceHttpDeleteConnection(connection);
+        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
         return request;
     }
 
@@ -113,6 +138,7 @@ static int http_request(const char *url, const char *method, const char *body,
 
     sceHttpDeleteRequest(request);
     sceHttpDeleteConnection(connection);
+    if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
     return (total > 0) ? total : (total < 0 ? total : -1);
 }
 
@@ -142,16 +168,20 @@ int http_get_binary(const char *url, void *response, unsigned int response_size)
     int received;
 
     if (!http_ready || !url || !response || response_size == 0) return -1;
+    if (s_http_mutex >= 0) sceKernelLockMutex(s_http_mutex, 1, NULL);
+
     vt_log(VT_LOG_DEBUG, "[HTTP] GET binario %s", url);
     connection = sceHttpCreateConnectionWithURL(http_template, url, 0);
     if (connection < 0) {
         vt_log(VT_LOG_ERROR, "[HTTP] Error creando conexion binaria: %d", connection);
+        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
         return connection;
     }
     request = sceHttpCreateRequestWithURL(connection, SCE_HTTP_METHOD_GET,
                                           url, 0);
     if (request < 0) {
         sceHttpDeleteConnection(connection);
+        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
         return request;
     }
     sceHttpSetAutoRedirect(request, 1);
@@ -176,11 +206,84 @@ int http_get_binary(const char *url, void *response, unsigned int response_size)
     }
     sceHttpDeleteRequest(request);
     sceHttpDeleteConnection(connection);
+    if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
     return total;
+}
+
+typedef struct {
+    FILE *fp;
+    volatile int *stop_flag;
+    volatile unsigned int *bytes_downloaded;
+    unsigned int total;
+} CurlStreamDownloadCtx;
+
+static size_t curl_stream_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
+{
+    CurlStreamDownloadCtx *ctx = (CurlStreamDownloadCtx *)userp;
+    if (!ctx || !ctx->fp) return 0;
+    if (ctx->stop_flag && *(ctx->stop_flag)) {
+        return 0; /* Abortar descarga inmediatamente si el usuario cambio de video */
+    }
+    size_t realsize = size * nmemb;
+    if (realsize == 0) return 0;
+    size_t written = fwrite(ptr, 1, realsize, ctx->fp);
+    if (written > 0) {
+        ctx->total += (unsigned int)written;
+        if (ctx->bytes_downloaded) {
+            *(ctx->bytes_downloaded) = ctx->total;
+        }
+        fflush(ctx->fp);
+    }
+    return written;
+}
+
+static int http_download_file_curl(const char *url, const char *dest_path,
+                                   volatile int *stop_flag,
+                                   volatile unsigned int *bytes_downloaded)
+{
+    FILE *fp = fopen(dest_path, "wb");
+    if (!fp) return -1;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        fclose(fp);
+        return -1;
+    }
+
+    CurlStreamDownloadCtx ctx;
+    ctx.fp = fp;
+    ctx.stop_flag = stop_flag;
+    ctx.bytes_downloaded = bytes_downloaded;
+    ctx.total = 0;
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+        "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+
+    curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada status=%ld bytes=%u", http_code, ctx.total);
+
+    curl_easy_cleanup(curl);
+    fclose(fp);
+    return (int)ctx.total;
 }
 
 int http_download_file(const char *url, const char *dest_path, volatile int *stop_flag, volatile unsigned int *bytes_downloaded)
 {
+    int stream_tmpl;
     int connection;
     int request;
     int status;
@@ -191,6 +294,11 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
 
     if (!http_ready || !url || !dest_path) return -1;
 
+    if (strncmp(url, "https://", 8) == 0) {
+        vt_log(VT_LOG_INFO, "[HTTP] Descargando stream HTTPS directo con libcurl a %s", dest_path);
+        return http_download_file_curl(url, dest_path, stop_flag, bytes_downloaded);
+    }
+
     vt_log(VT_LOG_INFO, "[HTTP] Descargando stream continuo desde '%s' a %s", url, dest_path);
     fp = fopen(dest_path, "wb");
     if (!fp) {
@@ -198,9 +306,15 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
         return -1;
     }
 
-    connection = sceHttpCreateConnectionWithURL(http_template, url, 0);
+    stream_tmpl = sceHttpCreateTemplate(BROWSER_USER_AGENT, SCE_HTTP_VERSION_1_1, 0);
+    if (stream_tmpl < 0) {
+        stream_tmpl = http_template;
+    }
+
+    connection = sceHttpCreateConnectionWithURL(stream_tmpl, url, 0);
     if (connection < 0) {
         vt_log(VT_LOG_ERROR, "[HTTP] Error conexion stream: %d", connection);
+        if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
         fclose(fp);
         return connection;
     }
@@ -209,6 +323,7 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
     if (request < 0) {
         vt_log(VT_LOG_ERROR, "[HTTP] Error request stream: %d", request);
         sceHttpDeleteConnection(connection);
+        if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
         fclose(fp);
         return request;
     }
@@ -245,18 +360,27 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
     fclose(fp);
     sceHttpDeleteRequest(request);
     sceHttpDeleteConnection(connection);
+    if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
     return (int)total;
 }
 
 void http_shutdown(void)
 {
     if (http_template >= 0) sceHttpDeleteTemplate(http_template);
+    if (s_http_mutex >= 0) {
+        sceKernelDeleteMutex(s_http_mutex);
+        s_http_mutex = -1;
+    }
     if (http_ready) {
+        curl_global_cleanup();
         sceHttpTerm();
+        sceSslTerm();
+        sceNetCtlTerm();
         sceNetTerm();
     }
     sceSysmoduleUnloadModule(SCE_SYSMODULE_HTTPS);
     sceSysmoduleUnloadModule(SCE_SYSMODULE_HTTP);
+    sceSysmoduleUnloadModule(SCE_SYSMODULE_SSL);
     sceSysmoduleUnloadModule(SCE_SYSMODULE_NET);
     http_template = -1;
     http_ready = 0;
