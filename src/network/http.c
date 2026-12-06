@@ -228,11 +228,11 @@ static size_t curl_stream_write_cb(void *ptr, size_t size, size_t nmemb, void *u
     if (realsize == 0) return 0;
     size_t written = fwrite(ptr, 1, realsize, ctx->fp);
     if (written > 0) {
+        fflush(ctx->fp);
         ctx->total += (unsigned int)written;
         if (ctx->bytes_downloaded) {
             *(ctx->bytes_downloaded) = ctx->total;
         }
-        fflush(ctx->fp);
     }
     return written;
 }
@@ -256,11 +256,22 @@ static int http_download_file_curl(const char *url, const char *dest_path,
     ctx.bytes_downloaded = bytes_downloaded;
     ctx.total = 0;
 
+    const char *ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    if (strstr(url, "c=IOS") != NULL) {
+        ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    } else if (strstr(url, "c=ANDROID_VR") != NULL) {
+        ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    } else if (strstr(url, "c=ANDROID") != NULL) {
+        ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+    } else if (strstr(url, "c=TVHTML5") != NULL) {
+        ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+    }
+
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT,
-        "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip");
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
@@ -271,13 +282,17 @@ static int http_download_file_curl(const char *url, const char *dest_path,
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
-    curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada status=%ld bytes=%u", http_code, ctx.total);
+    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada res=%d status=%ld bytes=%u",
+           (int)res, http_code, ctx.total);
 
     curl_easy_cleanup(curl);
     fclose(fp);
+    if (http_code >= 400 || (res != CURLE_OK && ctx.total < 10000)) {
+        return 0;
+    }
     return (int)ctx.total;
 }
 
@@ -348,9 +363,9 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
 
             size_t written = fwrite(chunk_buf, 1, received, fp);
             if (written > 0) {
+                fflush(fp);
                 total += (unsigned int)written;
                 if (bytes_downloaded) *bytes_downloaded = total;
-                fflush(fp);
             }
         }
     } else {

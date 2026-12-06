@@ -1,8 +1,8 @@
 # VitaTube
 
-Un cliente homebrew de YouTube para PlayStation Vita escrito en C. Permite explorar tendencias, realizar búsquedas con sugerencias en vivo y reproducir tanto videos bajo demanda como transmisiones en directo directamente en la consola mediante `libmpv` y `FFmpeg` acelerados por GXM sobre `vita2d`.
+Un cliente homebrew de YouTube para PlayStation Vita escrito en C. Permite iniciar sesión con tu cuenta de Google, explorar Inicio, Tendencias, Suscripciones y Shorts, realizar búsquedas con sugerencias en vivo, leer comentarios y reproducir videos y transmisiones en directo directamente en la consola mediante `libmpv` y `FFmpeg` acelerados por GXM sobre `vita2d`.
 
-> Proyecto homebrew no oficial, sin fines de lucro y sin afiliación con YouTube ni Google. Utiliza un servidor de Piped y un extractor configurados para consultar el catálogo y enviar el streaming de video hacia la consola.
+> Proyecto homebrew no oficial, sin fines de lucro y sin afiliación con YouTube ni Google, desarrollado para la comunidad de PlayStation Vita. Utiliza la API de YouTube InnerTube, un servidor de Piped y un extractor configurados para consultar el catálogo y enviar el streaming de video hacia la consola.
 
 | Inicio |
 |---|
@@ -16,19 +16,32 @@ Un cliente homebrew de YouTube para PlayStation Vita escrito en C. Permite explo
 |---|---|
 | ![Directos](docs/screenshots/live.png) | ![Configuración](docs/screenshots/settings.png) |
 
+| Shorts | Inicio de sesión (Google OAuth 2.0) |
+|---|---|
+| ![Shorts](docs/screenshots/shorts.png) | ![Inicio de sesión](docs/screenshots/login.png) |
+
+| Suscripciones | Comentarios |
+|---|---|
+| ![Suscripciones](docs/screenshots/subscriptions.png) | ![Comentarios](docs/screenshots/comments.png) |
+
+> **Nota para capturas nuevas:** agrega tus imágenes en `docs/screenshots/` con los nombres `shorts.png`, `login.png`, `subscriptions.png` y `comments.png` (o ajusta las rutas anteriores según tus archivos).
 
 ---
 
 ## Características
 
-- **Reproducción de videos y directos en PS Vita:** renderizado en pantalla completa (`960×544`) con `libmpv` (backend GXM) y `FFmpeg` integrado en `vita2d`. Detecta transmisiones en directo (`EN VIVO`), muestra espectadores y ajusta por defecto la calidad a `480p` en directos para mantener la fluidez.
+- **Inicio de sesión con Google (OAuth 2.0 Device Flow):** vincula tu cuenta de YouTube desde tu teléfono o PC usando el código en pantalla, con guardado de sesión y renovación automática de tokens.
+- **Reproducción de videos y directos en PS Vita:** renderizado en pantalla completa (`960×544`) con `libmpv` (backend GXM) y `FFmpeg` integrado en `vita2d`. Detecta transmisiones en directo (`EN VIVO`), muestra espectadores, ajusta por defecto la calidad a `480p` en directos para mantener la fluidez y muestra pantalla de error de reproducción cuando falla un stream.
+- **Shorts completos:** reproducción en bucle, seguimiento en tiempo real de Shorts vistos (evitando repetidos), avance rápido al siguiente Short, precarga en segundo plano, comentarios y modo vertical (*phone mode*).
+- **Suscripciones, Likes y Comentarios:** consulta tu feed real de canales suscritos, lee comentarios con avatares de canal, da like/dislike y gestiona suscripciones.
 - **Selector de calidad y autoplay:** permite elegir calidad máxima (`240p`, `360p`, `480p`, `720p`) tanto desde Configuración como al vuelo dentro del reproductor, además de activar/desactivar la reproducción automática.
 - **Búsqueda estilo TV con sugerencias en tiempo real:** teclado en pantalla (`ABC` y `&123`), autocompletado en vivo mientras escribes e historial de las últimas 5 búsquedas guardadas.
 - **Secciones integradas:**
   - **Inicio** y **Tendencias** con carga de miniaturas en segundo plano.
+  - **Shorts** con precarga y navegación continua.
+  - **Suscripciones** con tu feed de canales.
   - **Biblioteca** con historial persistente de videos reproducidos (con opción para vaciarlo).
   - **Configuración** para calidad y autoplay.
-  - **En desarrollo:** **Shorts**, **Suscripciones** y la pantalla de inicio de sesión / registro con Piped (actualmente solo cuentan con la interfaz base y aún no cargan el feed de suscripciones).
 - **Interfaz híbrida (botones + táctil):** control completo con D-pad y botones, soporte táctil frontal (navegación, barra de progreso, pausa y carrusel de relacionados) y desplazamiento con el panel táctil trasero.
 - **Retroalimentación sonora:** efectos de audio de navegación, selección y cancelación sintetizados por `sceAudioOut`.
 
@@ -38,13 +51,15 @@ Un cliente homebrew de YouTube para PlayStation Vita escrito en C. Permite explo
 
 ```text
 Interfaz vita2d (C, src/ui/)
-   ├── Catálogo / Búsqueda / Sugerencias    ──▶  Servidor Piped
-   ├── Obtención de stream (H.264 / MP4)    ──▶  Extractor de streams (respaldo vía Piped)
-   └── Reproducción (src/player/)           ──▶  libmpv (GXM) + FFmpeg + SceVideodec/AvPlayer
+   ├── Autenticación (src/auth/)             ──▶  Google OAuth 2.0 (Device Flow)
+   ├── Catálogo / Shorts / Subs / Comentarios──▶  YouTube InnerTube API (+ Piped)
+   ├── Obtención de stream (H.264 / MP4)     ──▶  Extractor de streams (respaldo InnerTube / Piped)
+   └── Reproducción (src/player/)            ──▶  libmpv (GXM) + FFmpeg + SceVideodec/AvPlayer
 ```
 
-- **Metadatos y navegación:** VitaTube consulta un servidor de **Piped** previamente configurado para obtener tendencias, resultados de búsqueda, sugerencias y miniaturas. La pantalla de inicio/registro en Piped ya existe como base de interfaz, pero la carga de suscripciones sigue pendiente de implementación.
-- **Streaming de video:** cuando seleccionas un video o directo, la app solicita el flujo compatible con la consola a un **extractor** configurado para enviar el streaming hacia la PS Vita (con respaldo de Piped si el extractor no responde), descargando y reproduciendo el flujo progresivamente mediante el protocolo interno `vts://` y `libmpv`.
+- **Autenticación y cuenta:** utiliza **OAuth 2.0 Device Flow** (`src/auth/`) para vincular cuentas de Google sin necesidad de introducir la contraseña en la consola, renovando el `access_token` automáticamente.
+- **Metadatos y navegación:** consulta **YouTube InnerTube** (`src/innertube/`) y un servidor de **Piped** previamente configurado para obtener Inicio, Tendencias, Suscripciones, Shorts, resultados de búsqueda, sugerencias, comentarios, avatares y reporte de videos vistos.
+- **Streaming de video:** cuando seleccionas un video, directo o Short, la app solicita un flujo compatible con la consola al **extractor** configurado (con respaldo directo desde InnerTube y Piped si el extractor no responde), descargando el flujo con `libcurl` / `SceHttp` y reproduciéndolo progresivamente mediante el protocolo interno `vts://` y `libmpv`.
 - **Rendimiento en consola:** asigna `192 MB` de heap (`_newlib_heap_size_user`), `2 MB` de stack para hilos de decodificación (`_pthread_stack_default_user`) y configura frecuencias de trabajo de fábrica (`444 MHz` CPU, `222 MHz` GPU/Bus, `166 MHz` Xbar).
 
 ### Estructura del proyecto
@@ -56,15 +71,18 @@ Interfaz vita2d (C, src/ui/)
 | `src/app.c` | Bucle principal, lectura de controles y ciclo de vida de módulos |
 | `src/audio.c` | Síntesis y reproducción de efectos de sonido en `sceAudioOut` |
 | `src/log.c` | Sistema de logs en `ux0:data/VitaTube/vitatube.log` y `debugnet` |
-| `src/ui/home.c` | Interfaz gráfica, teclado de búsqueda, menú lateral y overlay del reproductor |
-| `src/youtube/youtube.c` | Cliente Piped (tendencias, búsqueda, sugerencias, configuración y base de sesión) |
+| `src/auth/auth.c` | Flujo Google OAuth 2.0 Device Flow, polling y persistencia de tokens |
+| `src/innertube/innertube.c` | Cliente InnerTube (Home, Tendencias, Shorts, Suscripciones, Búsqueda, Comentarios y extracción directa) |
+| `src/vps/vps.c` | Cliente del extractor de streams para video MP4/H.264 |
+| `src/ui/home.c` | Interfaz gráfica, vinculación de cuenta, Shorts, comentarios, teclado y overlay del reproductor |
+| `src/youtube/youtube.c` | Capa de integración (InnerTube, Piped, suscripciones, ratings, historial y configuración) |
 | `src/youtube/history.c` | Persistencia del historial de reproducción (`history.dat`) |
-| `src/network/http.c` | Cliente HTTP/HTTPS con `SceHttp` y `SceSsl` |
-| `src/network/stream_api.c` | Comunicación con el extractor para obtener la URL de stream |
-| `src/network/cJSON.c` | Parser JSON integrado |
-| `src/player/video_player.c` | Reproductor basado en `libmpv` GXM, streaming en segundo plano y control de reproducción |
+| `src/network/http.c` | Cliente HTTP/HTTPS con `SceHttp`, `SceSsl` y descargas con `libcurl` |
+| `src/network/stream_api.c` | Cliente auxiliar para resolución de streams |
+| `src/network/cJSON.c` | Parser JSON auxiliar |
+| `src/player/video_player.c` | Reproductor basado en `libmpv` GXM, streaming en segundo plano, bucle y manejo de errores |
 | `assets/` | Ícono y recursos del LiveArea empaquetados en el `.vpk` |
-| `build/vita-media/` | Cabeceras (`include/`) y librerías estáticas (`lib/`) de `libmpv` y `FFmpeg` para Vita |
+| `build/vita-media/` | Cabeceras (`include/`) y librerías estáticas (`lib/`) de `libmpv`, `FFmpeg` y `libjansson` para Vita |
 | `deploy.sh` | Script auxiliar para compilar y enviar el binario a la consola por FTP |
 
 ---
@@ -74,7 +92,8 @@ Interfaz vita2d (C, src/ui/)
 1. Descarga o compila `VitaTube.vpk`.
 2. Instala el `.vpk` en tu PS Vita usando **VitaShell**.
 3. Conecta la PS Vita a una red Wi-Fi e inicia **VitaTube**.
-4. Navega por **Inicio** o **Tendencias**, abre la búsqueda con `Select` o el buscador superior, y consulta tu historial en **Biblioteca**.
+4. *(Opcional)* Abre el menú de cuenta para iniciar sesión con Google escaneando o ingresando el código en tu teléfono/PC y así habilitar tu feed personalizado y **Suscripciones**.
+5. Navega por **Inicio**, **Shorts**, **Tendencias**, **Suscripciones** o **Biblioteca**, o abre la búsqueda con `Select` o el buscador superior.
 
 ---
 
@@ -104,6 +123,16 @@ Interfaz vita2d (C, src/ui/)
 | `L` / `R` | Retroceder / adelantar `10 s` |
 | Táctil frontal | Tocar el video para pausar/reanudar, tocar la barra de progreso para saltar al tiempo deseado, o tocar botones y relacionados |
 
+### Shorts
+
+| Entrada | Acción |
+|---|---|
+| D-pad Arriba / Abajo | Cambiar al Short anterior / siguiente |
+| D-pad Izquierda / Derecha | Navegar entre barra lateral y botones de acción (Suscribirse, Play/Pausa, Like, Dislike, Comentarios, Modo vertical) |
+| Cruz (`×`) | Ejecutar acción seleccionada (o reintentar en caso de error) |
+| Cuadrado (`□`) | Abrir / cerrar panel de comentarios |
+| `L` / `R` | Dar Like / Suscribirse al canal |
+
 ---
 
 ## Compilación
@@ -115,11 +144,13 @@ Interfaz vita2d (C, src/ui/)
 3. **Dependencias precompiladas del repositorio** en `build/vita-media/` (ya incluidas en el repo y enlazadas directamente por `CMakeLists.txt`):
    - `libmpv` con soporte de renderizado **GXM** (`mpv/render_gxm.h`, `libmpv.a`).
    - `FFmpeg` para Vita (`libavcodec.a`, `libavfilter.a`, `libavformat.a`, `libavutil.a`, `libswresample.a`, `libswscale.a`).
+   - `jansson` (`libjansson.a`) para parseo JSON de OAuth e InnerTube.
 4. **Puertos y librerías de VitaSDK** (instalables con `vdpm` / incluidos en VitaSDK):
    - `vita2d`
+   - `curl`, `openssl` (`ssl`, `crypto`)
    - `libass` (`ass`), `harfbuzz`, `fribidi`, `freetype`
    - `libarchive` (`archive`), `bzip2` (`bz2`), `zstd`, `libpng` (`png16`), `zlib` (`z`), `libjpeg-turbo` (`jpeg`)
-   - `debugnet`, `pthread`, `m` y stubs del sistema `Sce*` (`SceVideodec`, `SceAudiodec`, `SceCodecEngine`, `SceGxm`, `SceAppMgr`, `ScePgf`, `SceCommonDialog`, `SceDisplay`, `SceCtrl`, `SceTouch`, `SceAudio`, `ScePower`, `SceSysmodule`, `SceIofilemgr`, `SceNet`, `SceHttp`, `SceSsl`, `SceLibKernel`, `SceProcessmgr`).
+   - `debugnet`, `pthread`, `m` y stubs del sistema `Sce*` (`SceVideodec`, `SceAudiodec`, `SceCodecEngine`, `SceGxm`, `SceAppMgr`, `ScePgf`, `SceCommonDialog`, `SceDisplay`, `SceCtrl`, `SceTouch`, `SceAudio`, `ScePower`, `SceSysmodule`, `SceIofilemgr`, `SceNet`, `SceNetCtl`, `SceHttp`, `SceSsl`, `SceRtc`, `SceLibKernel`, `SceProcessmgr`).
 
 ### Generar el `.vpk`
 
@@ -132,7 +163,7 @@ cmake --build build -j4
 
 Al finalizar se generarán `build/VitaTube.self` y `build/VitaTube.vpk`.
 
-> **Importante:** si necesitas limpiar una compilación anterior, **no elimines la carpeta `build/vita-media/`**, ya que contiene los encabezados y librerías estáticas de `libmpv` y `FFmpeg` que `CMakeLists.txt` necesita para enlazar.
+> **Importante:** si necesitas limpiar una compilación anterior, **no elimines la carpeta `build/vita-media/`**, ya que contiene los encabezados y librerías estáticas de `libmpv`, `FFmpeg` y `libjansson` que `CMakeLists.txt` necesita para enlazar.
 
 ### Despliegue rápido a la consola (opcional)
 
@@ -146,23 +177,24 @@ VITA_IP=<IP_DE_TU_PS_VITA> ./deploy.sh
 
 ## Datos, logs y solución de problemas
 
-Todos los datos locales se almacenan en `ux0:data/VitaTube/`:
+Los datos locales se almacenan en `ux0:data/VitaTube/` (y la sesión OAuth en `ux0:data/vitatube/auth.json`):
 
 | Archivo | Propósito |
 |---|---|
-| `config.ini` | Calidad máxima, autoplay y configuración de endpoints activos |
-| `history.dat` | Historial binario de videos reproducidos |
-| `searches.txt` | Últimas búsquedas realizadas |
-| `auth.token` / `auth.user` | Datos de sesión en Piped (en desarrollo) |
-| `stream.mp4` | Caché temporal de descarga progresiva del video actual |
-| `vitatube.log` | Log de eventos, red y errores del reproductor |
+| `ux0:data/vitatube/auth.json` | Tokens de sesión de Google OAuth 2.0 (`access_token` y `refresh_token`) |
+| `ux0:data/VitaTube/config.ini` | Calidad máxima, autoplay y configuración activa |
+| `ux0:data/VitaTube/history.dat` | Historial binario de videos reproducidos |
+| `ux0:data/VitaTube/searches.txt` | Últimas búsquedas realizadas |
+| `ux0:data/VitaTube/stream.mp4` | Caché temporal de descarga progresiva del video actual |
+| `ux0:data/VitaTube/vitatube.log` | Log de eventos, red y errores del reproductor |
 
 | Síntoma | Causa / Solución |
 |---|---|
-| Muestra `"Sin conexion; mostrando inicio local"` | Revisa que la PS Vita tenga acceso a internet y que el servidor Piped esté disponible |
-| `"No se pudo obtener el stream del video"` | Ni el extractor ni el respaldo de Piped pudieron resolver un flujo compatible (H.264/MP4); revisa `ux0:data/VitaTube/vitatube.log` |
+| Muestra `"Sin conexion; mostrando inicio local"` | Revisa que la PS Vita tenga acceso a internet y la fecha/hora de la consola esté sincronizada (requerido por HTTPS/TLS) |
+| Error al vincular la cuenta con Google | Verifica tu conexión Wi-Fi y vuelve a generar un nuevo código de dispositivo desde la pantalla de cuenta |
+| `"No se pudo obtener el stream del video"` | Ni el extractor ni el respaldo pudieron resolver un flujo compatible (H.264/MP4); revisa `ux0:data/VitaTube/vitatube.log` |
 | Un directo se entrecorta | Reduce la calidad a `360p` o `240p` desde el botón de ajustes dentro del reproductor |
-| Error de CMake indicando `VITASDK no esta configurado` o falta `mpv`/`avcodec` | Exporta `VITASDK` en tu shell y verifica que `build/vita-media/include` y `build/vita-media/lib` sigan presentes |
+| Error de CMake indicando `VITASDK no esta configurado` o falta `mpv`/`avcodec`/`jansson` | Exporta `VITASDK` en tu shell, instala los puertos de VitaSDK (`curl`, `openssl`, etc.) y verifica que `build/vita-media/include` y `build/vita-media/lib` sigan presentes |
 
 ---
 
@@ -170,5 +202,5 @@ Todos los datos locales se almacenan en `ux0:data/VitaTube/`:
 
 - [VitaSDK](https://vitasdk.org) y [vita2d](https://github.com/xerpi/vita2d)
 - [libmpv](https://mpv.io/) y [FFmpeg](https://ffmpeg.org/)
-- [Piped](https://github.com/TeamPiped/Piped)
-- [cJSON](https://github.com/DaveGamble/cJSON)
+- [libcurl](https://curl.se/libcurl/), [OpenSSL](https://www.openssl.org/) y [Jansson](https://digip.org/jansson/)
+- [Piped](https://github.com/TeamPiped/Piped) y [cJSON](https://github.com/DaveGamble/cJSON)

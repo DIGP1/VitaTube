@@ -1766,25 +1766,46 @@ static json_t *request_player_tracking_json(AuthSession *session,
     json_t *client = json_object();
 
     const char *custom_ua = NULL;
+    const char *yt_client_id = NULL;
+    const char *yt_client_ver = NULL;
+    int is_mobile_client = 0;
+
     if (client_mode == 1) {
-        /* ANDROID_VR: Respaldo para streamingData.formats (.mp4 directo) */
+        /* ANDROID_VR: Devuelve streamingData.formats (.mp4 directo sin signatureCipher) */
         json_object_set_new(client, "clientName", json_string("ANDROID_VR"));
-        json_object_set_new(client, "clientVersion", json_string("1.56.21"));
+        json_object_set_new(client, "clientVersion", json_string("1.61.48"));
         json_object_set_new(client, "deviceMake", json_string("Oculus"));
         json_object_set_new(client, "deviceModel", json_string("Quest 3"));
         json_object_set_new(client, "androidSdkVersion", json_integer(32));
         json_object_set_new(client, "osName", json_string("Android"));
         json_object_set_new(client, "osVersion", json_string("12L"));
-        custom_ua = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        custom_ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        yt_client_id = "28";
+        yt_client_ver = "1.61.48";
+        is_mobile_client = 1;
+    } else if (client_mode == 4) {
+        /* ANDROID: Cliente oficial de YouTube Android (devuelve itag 18 MP4 directo) */
+        json_object_set_new(client, "clientName", json_string("ANDROID"));
+        json_object_set_new(client, "clientVersion", json_string("20.10.38"));
+        json_object_set_new(client, "androidSdkVersion", json_integer(30));
+        json_object_set_new(client, "osName", json_string("Android"));
+        json_object_set_new(client, "osVersion", json_string("11"));
+        custom_ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+        yt_client_id = "3";
+        yt_client_ver = "20.10.38";
+        is_mobile_client = 1;
     } else if (client_mode == 2) {
-        /* IOS: Segundo respaldo para streamingData.formats */
+        /* IOS: Respaldo movil para streamingData.formats */
         json_object_set_new(client, "clientName", json_string("IOS"));
-        json_object_set_new(client, "clientVersion", json_string("19.45.4"));
+        json_object_set_new(client, "clientVersion", json_string("20.10.4"));
         json_object_set_new(client, "deviceMake", json_string("Apple"));
         json_object_set_new(client, "deviceModel", json_string("iPhone16,2"));
         json_object_set_new(client, "osName", json_string("iPhone"));
-        json_object_set_new(client, "osVersion", json_string("18.1.0.22B83"));
-        custom_ua = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
+        json_object_set_new(client, "osVersion", json_string("18.3.2.22D82"));
+        custom_ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        yt_client_id = "5";
+        yt_client_ver = "20.10.4";
+        is_mobile_client = 1;
     } else if (client_mode == 3) {
         /* TVHTML5_SIMPLY_EMBEDDED_PLAYER con OAuth: devuelve playabilityStatus="OK" y playbackTracking valido */
         json_object_set_new(client, "clientName", json_string("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
@@ -1792,10 +1813,14 @@ static json_t *request_player_tracking_json(AuthSession *session,
         json_t *tp = json_object();
         json_object_set_new(tp, "embedUrl", json_string("https://www.youtube.com/"));
         json_object_set_new(context, "thirdParty", tp);
+        yt_client_id = "85";
+        yt_client_ver = "2.0";
     } else {
         json_object_set_new(client, "clientName", json_string("TVHTML5"));
         json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
         json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        yt_client_id = "7";
+        yt_client_ver = "7.20240724.13.00";
     }
 
     json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
@@ -1803,18 +1828,20 @@ static json_t *request_player_tracking_json(AuthSession *session,
     json_object_set_new(context, "client", client);
     json_object_set_new(req, "context", context);
     json_object_set_new(req, "videoId", json_string(video_id));
-    if (cpn && cpn[0]) {
+    if (cpn && cpn[0] && !is_mobile_client) {
         json_object_set_new(req, "cpn", json_string(cpn));
     }
     json_object_set_new(req, "racyCheckOk", json_true());
     json_object_set_new(req, "contentCheckOk", json_true());
 
-    json_t *pb_ctx = json_object();
-    json_t *cpb_ctx = json_object();
-    json_object_set_new(cpb_ctx, "html5Preference", json_string("HTML5_PREF_WANTS"));
-    json_object_set_new(cpb_ctx, "signatureTimestamp", json_integer(20040));
-    json_object_set_new(pb_ctx, "contentPlaybackContext", cpb_ctx);
-    json_object_set_new(req, "playbackContext", pb_ctx);
+    if (!is_mobile_client) {
+        json_t *pb_ctx = json_object();
+        json_t *cpb_ctx = json_object();
+        json_object_set_new(cpb_ctx, "html5Preference", json_string("HTML5_PREF_WANTS"));
+        json_object_set_new(cpb_ctx, "signatureTimestamp", json_integer(20040));
+        json_object_set_new(pb_ctx, "contentPlaybackContext", cpb_ctx);
+        json_object_set_new(req, "playbackContext", pb_ctx);
+    }
 
     char *payload = json_dumps(req, JSON_COMPACT);
     json_decref(req);
@@ -1833,6 +1860,16 @@ static json_t *request_player_tracking_json(AuthSession *session,
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "X-Goog-Api-Format-Version: 2");
+    if (yt_client_id) {
+        char cid_hdr[64];
+        snprintf(cid_hdr, sizeof(cid_hdr), "X-YouTube-Client-Name: %s", yt_client_id);
+        headers = curl_slist_append(headers, cid_hdr);
+    }
+    if (yt_client_ver) {
+        char cver_hdr[64];
+        snprintf(cver_hdr, sizeof(cver_hdr), "X-YouTube-Client-Version: %s", yt_client_ver);
+        headers = curl_slist_append(headers, cver_hdr);
+    }
     if (custom_ua) {
         char ua_hdr[256];
         snprintf(ua_hdr, sizeof(ua_hdr), "User-Agent: %s", custom_ua);
@@ -1871,6 +1908,8 @@ static json_t *request_player_tracking_json(AuthSession *session,
     free(payload);
 
     if (res != CURLE_OK || http_code != 200 || !raw_buf.data) {
+        vt_log(VT_LOG_WARN, "[InnerTube] /player modo=%d fallo curl=%d http=%ld",
+               client_mode, (int)res, http_code);
         free(raw_buf.data);
         return NULL;
     }
@@ -2180,6 +2219,13 @@ static int pick_best_mp4_from_player_json(json_t *root, unsigned int max_quality
                                           char *out_url, size_t out_size)
 {
     if (!root || !out_url || out_size == 0) return -1;
+
+    /* Los directos en vivo (HLS) se delegan al respaldo del VPS (ffmpeg) */
+    json_t *vd = json_object_get(root, "videoDetails");
+    if (json_is_object(vd) && json_is_true(json_object_get(vd, "isLive"))) {
+        return -1;
+    }
+
     json_t *sd = json_object_get(root, "streamingData");
     if (!json_is_object(sd)) return -1;
 
@@ -2237,19 +2283,27 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
     char cpn[20];
     generate_unique_cpn(cpn, video_id);
 
-    /* Probar ANDROID_VR (1), luego IOS (2), luego TVHTML5 (0) */
-    const int modes[3] = { 1, 2, 0 };
-    for (int i = 0; i < 3; i++) {
+    /* Probar ANDROID (4) primero (mas rapido y confiable), luego ANDROID_VR (1), IOS (2) y TVHTML5 (3) */
+    const int modes[4] = { 4, 1, 2, 3 };
+    for (int i = 0; i < 4; i++) {
         json_t *root = request_player_tracking_json(session, video_id, cpn, hl, gl, modes[i]);
         if (root) {
+            char pstat_buf[32] = "?";
+            json_t *ps = json_object_get(root, "playabilityStatus");
+            const char *pstat = json_is_object(ps) ? json_string_value(json_object_get(ps, "status")) : NULL;
+            if (pstat && pstat[0]) {
+                snprintf(pstat_buf, sizeof(pstat_buf), "%s", pstat);
+            }
             int ok = pick_best_mp4_from_player_json(root, max_quality > 0 ? max_quality : 720,
                                                     out_url, out_size);
             json_decref(root);
             if (ok == 0 && out_url[0] != '\0') {
-                vt_log(VT_LOG_INFO, "[InnerTube] Stream directo MP4 extraido exitosamente (modo=%d) para %s",
-                       modes[i], video_id);
+                vt_log(VT_LOG_INFO, "[InnerTube] Stream directo MP4 extraido exitosamente (modo=%d status=%s) para %s",
+                       modes[i], pstat_buf, video_id);
                 return IT_OK;
             }
+            vt_log(VT_LOG_INFO, "[InnerTube] Directo modo=%d sin MP4 usable (status=%s) para %s",
+                   modes[i], pstat_buf, video_id);
         }
     }
 
