@@ -26,6 +26,7 @@
 
 #define CACHE_STREAM_PATH "ux0:data/VitaTube/stream.mp4"
 #define INITIAL_BUFFER_BYTES (768 * 1024) /* 768 KB de buffer para inicio casi inmediato */
+#define INITIAL_BUFFER_BYTES_HLS (256 * 1024) /* 256 KB para directos HLS MPEG-TS (arranque en ~2-3s) */
 
 typedef enum PlayerStage {
     PLAYER_STAGE_IDLE = 0,
@@ -891,8 +892,15 @@ void video_player_update(void)
     }
 
     /* 1. Comprobar si alcanzamos el buffer inicial o fin de descarga para iniciar reproducción */
+    unsigned int start_threshold = INITIAL_BUFFER_BYTES;
+    if (strstr(s_current_url, ".m3u8") != NULL ||
+        strstr(s_current_url, "/hls_variant/") != NULL ||
+        strstr(s_current_url, "/hls_playlist/") != NULL) {
+        start_threshold = INITIAL_BUFFER_BYTES_HLS;
+    }
+
     if (s_stage == PLAYER_STAGE_DOWNLOADING &&
-        (s_bytes_downloaded >= INITIAL_BUFFER_BYTES || s_download_completed)) {
+        (s_bytes_downloaded >= start_threshold || s_download_completed)) {
 
         if (s_download_completed && (s_download_result <= 0 || s_bytes_downloaded < 10000)) {
             vt_log(VT_LOG_ERROR, "[VideoPlayer] Fallo en descarga: ret=%d bytes=%u",

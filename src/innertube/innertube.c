@@ -2220,14 +2220,20 @@ static int pick_best_mp4_from_player_json(json_t *root, unsigned int max_quality
 {
     if (!root || !out_url || out_size == 0) return -1;
 
-    /* Los directos en vivo (HLS) se delegan al respaldo del VPS (ffmpeg) */
-    json_t *vd = json_object_get(root, "videoDetails");
-    if (json_is_object(vd) && json_is_true(json_object_get(vd, "isLive"))) {
-        return -1;
-    }
-
     json_t *sd = json_object_get(root, "streamingData");
     if (!json_is_object(sd)) return -1;
+
+    /* Para directos en vivo, extraer el manifiesto HLS directo de YouTube (.m3u8) */
+    json_t *vd = json_object_get(root, "videoDetails");
+    int is_live = (json_is_object(vd) && json_is_true(json_object_get(vd, "isLive")));
+    if (is_live) {
+        const char *hls_url = json_string_value(json_object_get(sd, "hlsManifestUrl"));
+        if (hls_url && strncmp(hls_url, "https://", 8) == 0) {
+            snprintf(out_url, out_size, "%s", hls_url);
+            return 0;
+        }
+        return -1;
+    }
 
     json_t *formats = json_object_get(sd, "formats");
     if (!json_is_array(formats)) return -1;
