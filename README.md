@@ -24,7 +24,6 @@ Un cliente homebrew de YouTube para PlayStation Vita escrito en C. Permite inici
 |---|---|
 | ![Suscripciones](docs/screenshots/subscriptions.png) | ![Comentarios](docs/screenshots/comments.png) |
 
-> **Nota para capturas nuevas:** agrega tus imágenes en `docs/screenshots/` con los nombres `shorts.png`, `login.png`, `subscriptions.png` y `comments.png` (o ajusta las rutas anteriores según tus archivos).
 
 ---
 
