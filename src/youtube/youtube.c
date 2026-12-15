@@ -513,6 +513,7 @@ int youtube_oauth_poll(const AuthDeviceCode *code, volatile int *cancel_flag)
     AuthStatus st = auth_poll_for_token(code, &s_oauth_session, cancel_flag);
     if (st == AUTH_OK && s_oauth_session.logged_in) {
         snprintf(auth_username, sizeof(auth_username), "Google OAuth");
+        innertube_reset_shorts_feed();
         return 0;
     }
     return (int)st;
@@ -585,6 +586,7 @@ int youtube_is_logged_in(void)
 void youtube_logout(void)
 {
     auth_clear_session(&s_oauth_session);
+    innertube_reset_shorts_feed();
     auth_token[0] = 0;
     auth_username[0] = 0;
     remove("ux0:data/VitaTube/auth.token");
@@ -766,72 +768,50 @@ int youtube_select_stream(const char *json, char *url, unsigned int size,
     return (int)length;
 }
 
-int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int size)
+int youtube_get_stream_urls(const char *video_id,
+                            char *video_url, unsigned int video_size,
+                            char *audio_url, unsigned int audio_size)
 {
-    if (!video_id || !url || size == 0) return -1;
+    if (!video_id || !video_url || video_size == 0) return -1;
+    video_url[0] = '\0';
+    if (audio_url && audio_size > 0) audio_url[0] = '\0';
+
     unsigned int q = max_quality > 0 ? max_quality : 720;
+    http_set_preferred_quality(q);
+    http_set_preferred_fps(youtube_preferred_fps());
     if (innertube_extract_direct_stream(&s_oauth_session, video_id, q,
-                                        "es", region_code, url, (size_t)size) == IT_OK &&
-        url[0] != '\0') {
+                                        "es", region_code,
+                                        video_url, (size_t)video_size,
+                                        audio_url, (size_t)audio_size) == IT_OK &&
+        video_url[0] != '\0') {
+        if (audio_url && audio_url[0] != '\0') {
+            vt_log(VT_LOG_INFO, "[YouTube] Modo Directo: Stream DASH (Video+Audio) obtenido directo de YouTube");
+        } else {
+            vt_log(VT_LOG_INFO, "[YouTube] Modo Directo: Stream MP4/HLS obtenido directo de YouTube");
+        }
         return 0;
     }
+
+    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream directo de YouTube para %s", video_id);
     return -1;
+}
+
+int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int size)
+{
+    return youtube_get_stream_urls(video_id, url, size, NULL, 0);
 }
 
 int youtube_get_vps_stream_url(const char *video_id, char *url, unsigned int size)
 {
-    if (!video_id || !url || size == 0) return -1;
-
-    if (max_quality == 720 || max_quality == 0) {
-        char *vps_url = get_video_url_from_vps(video_id);
-        if (vps_url) {
-            snprintf(url, size, "%s", vps_url);
-            free(vps_url);
-            vt_log(VT_LOG_INFO, "[YouTube] Stream 720p H.264 obtenido desde VPS (respaldo)");
-            return 0;
-        }
-    }
-
-    char q_str[16];
-    snprintf(q_str, sizeof(q_str), "%u", max_quality > 0 ? max_quality : 720);
-
-    if (vps_get_video_url_quality(video_id, q_str, url, size) == 0 && url[0] != '\0') {
-        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp H.264 obtenido desde VPS (respaldo)", q_str);
-        return 0;
-    }
-
-    if (stream_api_get_url_quality(video_id, url, size, q_str) == 0 && url[0] != '\0') {
-        vt_log(VT_LOG_INFO, "[YouTube] Stream %sp obtenido exitosamente de StreamAPI (respaldo)", q_str);
-        return 0;
-    }
-
+    (void)video_id;
+    (void)url;
+    (void)size;
     return -1;
 }
 
 int youtube_get_stream_url(const char *video_id, char *url, unsigned int size)
 {
-    if (!video_id || !url || size == 0) return -1;
-
-    /*
-     * Arquitectura Hibrida:
-     * 1. Primero intentar extraccion DIRECTA desde YouTube (ANDROID_VR / IOS) usando
-     *    la IP Wi-Fi del usuario para no saturar el VPS y escalar a muchos usuarios.
-     */
-    if (youtube_get_direct_stream_url(video_id, url, size) == 0) {
-        vt_log(VT_LOG_INFO, "[YouTube] Modo Hibrido: Stream directo MP4 obtenido de YouTube (sin usar VPS)");
-        return 0;
-    }
-
-    /*
-     * 2. Respaldo automatico con el VPS (para directos en vivo, videos restringidos o sin MP4 directo).
-     */
-    vt_log(VT_LOG_INFO, "[YouTube] Modo Hibrido: Extraccion directa no disponible, usando VPS de respaldo...");
-    if (youtube_get_vps_stream_url(video_id, url, size) == 0) {
-        return 0;
-    }
-
-    vt_log(VT_LOG_ERROR, "[YouTube] No se pudo obtener el stream ni directo ni desde el VPS");
-    return -1;
+    return youtube_get_stream_urls(video_id, url, size, NULL, 0);
 }
 
 int youtube_parse_videos(const char *json, YoutubeVideo *videos,
@@ -891,6 +871,15 @@ int youtube_home(YoutubeVideo *videos, unsigned int capacity)
     return (count > 0) ? (int)count : -1;
 }
 
+int youtube_more_home(YoutubeVideo *videos, unsigned int capacity)
+{
+    unsigned int count = 0;
+    InnerTubeStatus st = innertube_fetch_more_home(&s_oauth_session,
+                                                   "es", region_code,
+                                                   videos, capacity, &count);
+    return (st == IT_OK && count > 0) ? (int)count : -1;
+}
+
 int youtube_shorts(YoutubeVideo *videos, unsigned int capacity)
 {
     unsigned int count = 0;
@@ -898,6 +887,15 @@ int youtube_shorts(YoutubeVideo *videos, unsigned int capacity)
                                           INNERTUBE_BROWSE_SHORTS,
                                           "es", region_code,
                                           videos, capacity, &count);
+    return (st == IT_OK && count > 0) ? (int)count : -1;
+}
+
+int youtube_more_shorts(YoutubeVideo *videos, unsigned int capacity)
+{
+    unsigned int count = 0;
+    InnerTubeStatus st = innertube_fetch_more_shorts(&s_oauth_session,
+                                                     "es", region_code,
+                                                     videos, capacity, &count);
     return (st == IT_OK && count > 0) ? (int)count : -1;
 }
 
@@ -1034,6 +1032,8 @@ int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
     return bytes;
 }
 
+static unsigned int preferred_fps = 30;
+
 unsigned int youtube_max_quality(void)
 {
     return max_quality;
@@ -1041,30 +1041,56 @@ unsigned int youtube_max_quality(void)
 
 void youtube_set_max_quality(unsigned int quality)
 {
-    if (quality == 360 || quality == 480 || quality == 720) {
+    if (quality == 144 || quality == 240 || quality == 360 ||
+        quality == 480 || quality == 720) {
         max_quality = quality;
+        http_set_preferred_quality(quality);
     }
+}
+
+unsigned int youtube_preferred_fps(void)
+{
+    return preferred_fps;
+}
+
+void youtube_set_preferred_fps(unsigned int fps)
+{
+    preferred_fps = (fps >= 45) ? 60 : 30;
+    http_set_preferred_fps(preferred_fps);
 }
 
 const char *youtube_quality_label(void)
 {
+    if (max_quality == 144) return "144p";
     if (max_quality == 240) return "240p";
     if (max_quality == 360) return "360p";
     if (max_quality == 480) return "480p";
+    if (preferred_fps >= 60) return "720p 60fps";
     return "720p";
 }
 
 void youtube_cycle_quality(void)
 {
-    if (max_quality == 720) {
+    if (max_quality == 720 && preferred_fps >= 60) {
+        preferred_fps = 30;
+    } else if (max_quality == 720) {
         max_quality = 480;
+        preferred_fps = 30;
     } else if (max_quality == 480) {
         max_quality = 360;
+        preferred_fps = 30;
     } else if (max_quality == 360) {
         max_quality = 240;
+        preferred_fps = 30;
+    } else if (max_quality == 240) {
+        max_quality = 144;
+        preferred_fps = 30;
     } else {
         max_quality = 720;
+        preferred_fps = 60;
     }
+    http_set_preferred_quality(max_quality);
+    http_set_preferred_fps(preferred_fps);
 }
 
 int youtube_autoplay(void)

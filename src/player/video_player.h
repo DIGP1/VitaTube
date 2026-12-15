@@ -28,10 +28,11 @@ int video_player_init(void);
 void video_player_shutdown(void);
 
 /**
- * Abre un stream de video desde una URL directa (H.264/AAC MP4).
- * Inicia la descarga progresiva en un hilo de background y el reproductor de hardware SceAvPlayer.
+ * Abre un stream de video desde una URL directa (H.264/AAC MP4 o HLS),
+ * o en modo Adaptive DASH con video_url + audio_url separados.
  */
 int video_player_open(const char *stream_url);
+int video_player_open_av(const char *video_url, const char *audio_url);
 
 /**
  * Detiene la reproduccion y cancela cualquier descarga activa.

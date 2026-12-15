@@ -82,6 +82,12 @@ static char *build_innertube_request_json(InnerTubeClientType client_type,
         json_object_set_new(client, "clientName", json_string("TVHTML5"));
         json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
         json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        if (browse_id && browse_id[0]) {
+            json_t *tv_info = json_object();
+            json_object_set_new(tv_info, "appQuality", json_string("TV_APP_QUALITY_FULL_ANIMATION"));
+            json_object_set_new(tv_info, "zylonLeftNav", json_true());
+            json_object_set_new(client, "tvAppInfo", tv_info);
+        }
     } else {
         json_object_set_new(client, "clientName", json_string("WEB"));
         json_object_set_new(client, "clientVersion", json_string("2.20240725.01.00"));
@@ -92,6 +98,10 @@ static char *build_innertube_request_json(InnerTubeClientType client_type,
     json_object_set_new(client, "gl", json_string(safe_gl));
 
     json_object_set_new(context, "client", client);
+    json_t *user_obj = json_object();
+    json_object_set_new(user_obj, "enableSafetyMode", json_false());
+    json_object_set_new(user_obj, "lockedSafetyMode", json_false());
+    json_object_set_new(context, "user", user_obj);
     json_object_set_new(root, "context", context);
 
     if (browse_id && browse_id[0]) {
@@ -138,6 +148,8 @@ static InnerTubeStatus execute_innertube_http_post(const char *url,
             "User-Agent: Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version");
         headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
         headers = curl_slist_append(headers, "Referer: https://www.youtube.com/tv");
+        headers = curl_slist_append(headers, "X-YouTube-Client-Name: 7");
+        headers = curl_slist_append(headers, "X-YouTube-Client-Version: 5.20260707");
     } else {
         headers = curl_slist_append(headers,
             "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -150,6 +162,7 @@ static InnerTubeStatus execute_innertube_http_post(const char *url,
     /* El token OAuth 2.0 Device Flow es exclusivo del cliente TVHTML5 (IT_CLIENT_TV);
      * enviarlo con clientName="WEB" provoca HTTP 400 INVALID_ARGUMENT en /search y /next. */
     if (client_type == IT_CLIENT_TV && session && session->logged_in && session->access_token[0] != '\0') {
+        headers = curl_slist_append(headers, "X-Goog-AuthUser: 0");
         snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", session->access_token);
         headers = curl_slist_append(headers, auth_header);
     }
@@ -461,6 +474,17 @@ static unsigned int s_personal_channel_cursor = 0;
 static int s_harvest_personal_channels = 0;
 
 static char s_tv_home_cont_token[1024] = {0};
+static char s_reel_seq_continuation[2048] = {0};
+
+void innertube_reset_shorts_feed(void)
+{
+    s_cached_home_shorts_count = 0;
+    s_cached_home_shorts_auth = 0;
+    s_personal_channel_count = 0;
+    s_personal_channel_cursor = 0;
+    s_tv_home_cont_token[0] = '\0';
+    s_reel_seq_continuation[0] = '\0';
+}
 
 static void load_watched_ids_once(void)
 {
@@ -745,6 +769,193 @@ static int is_tv_tile_short(json_t *tr)
     return 0;
 }
 
+static int is_lockup_short(json_t *lvm)
+{
+    if (!json_is_object(lvm)) return 0;
+    const char *ctype = json_string_value(json_object_get(lvm, "contentType"));
+    if (ctype && strstr(ctype, "SHORT")) return 1;
+
+    json_t *rc = json_object_get(lvm, "rendererContext");
+    json_t *cc = json_is_object(rc) ? json_object_get(rc, "commandContext") : NULL;
+    json_t *ot = json_is_object(cc) ? json_object_get(cc, "onTap") : NULL;
+    json_t *ic = json_is_object(ot) ? json_object_get(ot, "innertubeCommand") : NULL;
+    if (json_is_object(ic) && json_is_object(json_object_get(ic, "reelWatchEndpoint"))) {
+        return 1;
+    }
+
+    json_t *ci = json_object_get(lvm, "contentImage");
+    json_t *tvm = json_is_object(ci) ? json_object_get(ci, "thumbnailViewModel") : NULL;
+    json_t *overlays = json_is_object(tvm) ? json_object_get(tvm, "overlays") : NULL;
+    if (json_is_array(overlays)) {
+        size_t i;
+        json_t *ov;
+        json_array_foreach(overlays, i, ov) {
+            json_t *tbov = json_object_get(ov, "thumbnailBottomOverlayViewModel");
+            json_t *badges = json_is_object(tbov) ? json_object_get(tbov, "badges") : NULL;
+            if (!json_is_array(badges)) continue;
+            size_t j;
+            json_t *b;
+            json_array_foreach(badges, j, b) {
+                json_t *tbvm = json_object_get(b, "thumbnailBadgeViewModel");
+                if (!json_is_object(tbvm)) continue;
+                json_t *brc = json_object_get(tbvm, "rendererContext");
+                json_t *bac = json_is_object(brc) ? json_object_get(brc, "accessibilityContext") : NULL;
+                const char *lbl = json_is_object(bac) ? json_string_value(json_object_get(bac, "label")) : NULL;
+                if (lbl && strcasecmp(lbl, "Shorts") == 0) return 1;
+                json_t *icon = json_object_get(tbvm, "icon");
+                json_t *srcs = json_is_object(icon) ? json_object_get(icon, "sources") : NULL;
+                if (json_is_array(srcs) && json_array_size(srcs) > 0) {
+                    json_t *cr = json_object_get(json_array_get(srcs, 0), "clientResource");
+                    const char *iname = json_is_object(cr) ? json_string_value(json_object_get(cr, "imageName")) : NULL;
+                    if (iname && strstr(iname, "SHORTS")) return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Extrae un nodo `lockupViewModel` (formato moderno de TVHTML5 para Shorts y videos) */
+static void parse_lockup_view_model(json_t *lvm, YoutubeVideo *videos,
+                                    unsigned int capacity, unsigned int *count)
+{
+    if (!json_is_object(lvm)) return;
+
+    const char *video_id = json_string_value(json_object_get(lvm, "contentId"));
+    if (!video_id || strlen(video_id) != 11) {
+        json_t *rc = json_object_get(lvm, "rendererContext");
+        json_t *cc = json_is_object(rc) ? json_object_get(rc, "commandContext") : NULL;
+        json_t *ot = json_is_object(cc) ? json_object_get(cc, "onTap") : NULL;
+        json_t *ic = json_is_object(ot) ? json_object_get(ot, "innertubeCommand") : NULL;
+        json_t *rep = json_is_object(ic) ? json_object_get(ic, "reelWatchEndpoint") : NULL;
+        json_t *wep = json_is_object(ic) ? json_object_get(ic, "watchEndpoint") : NULL;
+        if (json_is_object(rep)) {
+            video_id = json_string_value(json_object_get(rep, "videoId"));
+        } else if (json_is_object(wep)) {
+            video_id = json_string_value(json_object_get(wep, "videoId"));
+        }
+    }
+    if (!video_id || strlen(video_id) != 11) return;
+
+    int is_short = is_lockup_short(lvm);
+    const char *title = NULL;
+    const char *channel = NULL;
+    const char *published = NULL;
+    const char *views_str = NULL;
+    const char *dur_str = NULL;
+    const char *thumb = NULL;
+    int is_live = 0;
+
+    json_t *ci = json_object_get(lvm, "contentImage");
+    json_t *tvm = json_is_object(ci) ? json_object_get(ci, "thumbnailViewModel") : NULL;
+    if (json_is_object(tvm)) {
+        thumb = extract_thumbnail_url(json_object_get(tvm, "image"));
+        json_t *overlays = json_object_get(tvm, "overlays");
+        if (json_is_array(overlays)) {
+            size_t i;
+            json_t *ov;
+            json_array_foreach(overlays, i, ov) {
+                json_t *tbov = json_object_get(ov, "thumbnailBottomOverlayViewModel");
+                json_t *badges = json_is_object(tbov) ? json_object_get(tbov, "badges") : NULL;
+                if (!json_is_array(badges)) continue;
+                size_t j;
+                json_t *b;
+                json_array_foreach(badges, j, b) {
+                    json_t *tbvm = json_object_get(b, "thumbnailBadgeViewModel");
+                    if (!json_is_object(tbvm)) continue;
+                    const char *btxt = json_string_value(json_object_get(tbvm, "text"));
+                    const char *bstyle = json_string_value(json_object_get(tbvm, "badgeStyle"));
+                    int icon_live = 0;
+                    json_t *icon = json_object_get(tbvm, "icon");
+                    json_t *srcs = json_is_object(icon) ? json_object_get(icon, "sources") : NULL;
+                    if (json_is_array(srcs) && json_array_size(srcs) > 0) {
+                        json_t *cr = json_object_get(json_array_get(srcs, 0), "clientResource");
+                        const char *iname = json_is_object(cr) ? json_string_value(json_object_get(cr, "imageName")) : NULL;
+                        if (iname && strstr(iname, "LIVE")) icon_live = 1;
+                    }
+                    if (icon_live ||
+                        (bstyle && strstr(bstyle, "LIVE")) ||
+                        (btxt && (strstr(btxt, "VIVO") || strstr(btxt, "LIVE") ||
+                                  strstr(btxt, "DIRECTO") || strstr(btxt, "Directo")))) {
+                        is_live = 1;
+                    } else if (btxt && strchr(btxt, ':')) {
+                        dur_str = btxt;
+                    }
+                }
+            }
+        }
+    }
+
+    json_t *meta = json_object_get(lvm, "metadata");
+    json_t *lmvm = json_is_object(meta) ? json_object_get(meta, "lockupMetadataViewModel") : NULL;
+    if (json_is_object(lmvm)) {
+        title = extract_text_obj(json_object_get(lmvm, "title"));
+        json_t *m2 = json_object_get(lmvm, "metadata");
+        json_t *cmvm = json_is_object(m2) ? json_object_get(m2, "contentMetadataViewModel") : NULL;
+        json_t *rows = json_is_object(cmvm) ? json_object_get(cmvm, "metadataRows") : NULL;
+        if (json_is_array(rows)) {
+            size_t r_idx;
+            json_t *row;
+            json_array_foreach(rows, r_idx, row) {
+                json_t *rbadges = json_object_get(row, "badges");
+                if (json_is_array(rbadges)) {
+                    size_t bi;
+                    json_t *rb;
+                    json_array_foreach(rbadges, bi, rb) {
+                        json_t *bvm = json_object_get(rb, "badgeViewModel");
+                        if (!json_is_object(bvm)) continue;
+                        const char *bs = json_string_value(json_object_get(bvm, "badgeStyle"));
+                        const char *bt = json_string_value(json_object_get(bvm, "badgeText"));
+                        if ((bs && strstr(bs, "LIVE")) ||
+                            (bt && (strstr(bt, "DIRECTO") || strstr(bt, "VIVO") || strstr(bt, "LIVE")))) {
+                            is_live = 1;
+                        }
+                    }
+                }
+                json_t *parts = json_object_get(row, "metadataParts");
+                if (!json_is_array(parts)) continue;
+                size_t p_idx;
+                json_t *part;
+                json_array_foreach(parts, p_idx, part) {
+                    const char *txt = extract_text_obj(json_object_get(part, "text"));
+                    const char *acc = json_string_value(json_object_get(part, "accessibilityLabel"));
+                    const char *cand = (acc && acc[0]) ? acc : txt;
+                    if (!cand || !cand[0]) continue;
+                    if (!published && (strstr(cand, "hace ") || strstr(cand, "Hace ") ||
+                                       strstr(cand, " ago") || strstr(cand, "semana") ||
+                                       strstr(cand, "mes") || strstr(cand, "dia") ||
+                                       strstr(cand, "d\xC3\xAD" "a") || strstr(cand, "a\xC3\xB1" "o") ||
+                                       strstr(cand, "hora") || strstr(cand, "minuto"))) {
+                        published = cand;
+                    } else if (!views_str && (strstr(cand, "vista") || strstr(cand, "view") ||
+                                              strstr(cand, "visualizaci") || strstr(cand, "espectador") ||
+                                              strstr(cand, "usuarios") || strstr(cand, "watching") ||
+                                              strstr(cand, "millon") ||
+                                              (txt && (strstr(txt, "M") || strstr(txt, "K") || strstr(txt, "mil"))))) {
+                        views_str = cand;
+                        if (strstr(cand, "espectador") || strstr(cand, "watching") || strstr(cand, "usuarios")) {
+                            is_live = 1;
+                        }
+                    } else if (!channel && txt && txt[0]) {
+                        channel = txt;
+                    }
+                }
+            }
+        }
+    }
+
+    unsigned int duration = is_short ? 45 : parse_duration_string(dur_str);
+    unsigned long views   = parse_views_string(views_str);
+    if (is_short && views == 0) {
+        views = fallback_short_views(video_id);
+    }
+
+    append_video_item(videos, capacity, count, video_id,
+                      (title && title[0]) ? title : (is_short ? "YouTube Short" : "Video de YouTube"),
+                      (channel && channel[0]) ? channel : (is_short ? "YouTube Shorts" : "YouTube"),
+                      published, thumb, duration, views, is_short ? 0 : is_live);
+}
+
 /* Extrae un nodo `reelItemRenderer` o `shortsLockupViewModel` (Shorts) */
 static void parse_short_renderer(json_t *sr, YoutubeVideo *videos,
                                  unsigned int capacity, unsigned int *count)
@@ -818,6 +1029,7 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
     if (!video_id) return;
 
     int is_short = is_tv_tile_short(tr);
+    int is_live = 0;
     const char *title = NULL;
     const char *channel = NULL;
     const char *published = NULL;
@@ -837,6 +1049,28 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
                 json_t *ts = json_object_get(ov, "thumbnailOverlayTimeStatusRenderer");
                 if (json_is_object(ts)) {
                     dur_str = extract_text_obj(json_object_get(ts, "text"));
+                    const char *tstyle = json_string_value(json_object_get(ts, "style"));
+                    if (tstyle && strstr(tstyle, "LIVE")) {
+                        is_live = 1;
+                    }
+                }
+                json_t *tb = json_object_get(ov, "thumbnailOverlayBadgeViewModel");
+                if (json_is_object(tb)) {
+                    json_t *tbadges = json_object_get(tb, "thumbnailBadges");
+                    if (json_is_array(tbadges)) {
+                        size_t bi;
+                        json_t *b;
+                        json_array_foreach(tbadges, bi, b) {
+                            json_t *tbvm = json_object_get(b, "thumbnailBadgeViewModel");
+                            if (!json_is_object(tbvm)) continue;
+                            const char *bs = json_string_value(json_object_get(tbvm, "badgeStyle"));
+                            const char *bt = json_string_value(json_object_get(tbvm, "text"));
+                            if ((bs && strstr(bs, "LIVE")) ||
+                                (bt && (strstr(bt, "LIVE") || strstr(bt, "VIVO") || strstr(bt, "DIRECTO")))) {
+                                is_live = 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -858,9 +1092,23 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
                     json_t *i_val;
                     json_array_foreach(items, i_idx, i_val) {
                         json_t *lir = json_object_get(i_val, "lineItemRenderer");
+                        json_t *bdg = json_is_object(lir) ? json_object_get(lir, "badge") : NULL;
+                        json_t *mbr = json_is_object(bdg) ? json_object_get(bdg, "metadataBadgeRenderer") : NULL;
+                        if (json_is_object(mbr)) {
+                            const char *bstyle = json_string_value(json_object_get(mbr, "style"));
+                            const char *blabel = json_string_value(json_object_get(mbr, "label"));
+                            if ((bstyle && strstr(bstyle, "LIVE")) ||
+                                (blabel && (strstr(blabel, "LIVE") || strstr(blabel, "VIVO") || strstr(blabel, "DIRECTO")))) {
+                                is_live = 1;
+                            }
+                        }
                         const char *txt = extract_text_obj(json_object_get(lir, "text"));
                         if (txt && txt[0]) {
                             if (strcmp(txt, "\xE2\x80\xA2") == 0 || strcmp(txt, "*") == 0 || strcmp(txt, "|") == 0) {
+                                continue;
+                            }
+                            if (strstr(txt, "EN DIRECTO") || strstr(txt, "EN VIVO") || strstr(txt, "LIVE NOW")) {
+                                is_live = 1;
                                 continue;
                             }
                             if (!published && (strstr(txt, "hace ") || strstr(txt, "Hace ") ||
@@ -870,9 +1118,14 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
                                                strstr(txt, "hora") || strstr(txt, "minuto"))) {
                                 published = txt;
                             } else if (!views_str && (strstr(txt, "vista") || strstr(txt, "view") ||
-                                                      strstr(txt, "visualizaci") || strstr(txt, "mil ") ||
+                                                      strstr(txt, "visualizaci") || strstr(txt, "espectador") ||
+                                                      strstr(txt, "usuarios") || strstr(txt, "watching") ||
+                                                      strstr(txt, "mil ") ||
                                                       strstr(txt, "K") || strstr(txt, "M"))) {
                                 views_str = txt;
+                                if (strstr(txt, "espectador") || strstr(txt, "usuarios") || strstr(txt, "watching")) {
+                                    is_live = 1;
+                                }
                             } else if (!channel) {
                                 channel = txt;
                             }
@@ -883,18 +1136,25 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
         }
     }
 
-    if (!views_str) {
-        json_t *acc = json_object_get(tr, "accessibility");
-        json_t *acc_data = json_is_object(acc) ? json_object_get(acc, "accessibilityData") : NULL;
-        const char *label = json_is_object(acc_data) ? json_string_value(json_object_get(acc_data, "label")) : NULL;
-        if (label) {
-            const char *vpos = strstr(label, "vistas");
-            if (!vpos) vpos = strstr(label, "visualizaciones");
-            if (!vpos) vpos = strstr(label, "views");
+    json_t *acc = json_object_get(tr, "accessibility");
+    json_t *acc_data = json_is_object(acc) ? json_object_get(acc, "accessibilityData") : NULL;
+    const char *acc_label = json_is_object(acc_data) ? json_string_value(json_object_get(acc_data, "label")) : NULL;
+    if (acc_label) {
+        if (!is_short && (strstr(acc_label, "EN DIRECTO") || strstr(acc_label, "en directo") ||
+                          strstr(acc_label, "espectadores") || strstr(acc_label, "usuarios viendo") ||
+                          strstr(acc_label, "watching"))) {
+            is_live = 1;
+        }
+        if (!views_str) {
+            const char *vpos = strstr(acc_label, "vistas");
+            if (!vpos) vpos = strstr(acc_label, "visualizaciones");
+            if (!vpos) vpos = strstr(acc_label, "espectadores");
+            if (!vpos) vpos = strstr(acc_label, "usuarios");
+            if (!vpos) vpos = strstr(acc_label, "views");
             if (vpos) {
                 const char *start = vpos;
-                while (start > label && (start == vpos || !isdigit((unsigned char)*start))) start--;
-                while (start > label && (isdigit((unsigned char)start[-1]) || start[-1] == ',' || start[-1] == '.')) start--;
+                while (start > acc_label && (start == vpos || !isdigit((unsigned char)*start))) start--;
+                while (start > acc_label && (isdigit((unsigned char)start[-1]) || start[-1] == ',' || start[-1] == '.')) start--;
                 views_str = start;
             }
         }
@@ -905,7 +1165,11 @@ static void parse_tv_tile_renderer(json_t *tr, YoutubeVideo *videos,
     if (is_short && views == 0) {
         views = fallback_short_views(video_id);
     }
-    int is_live = (!is_short && dur_str && (strstr(dur_str, "LIVE") || strstr(dur_str, "VIVO"))) ? 1 : 0;
+    if (!is_short && dur_str &&
+        (strstr(dur_str, "LIVE") || strstr(dur_str, "VIVO") || strstr(dur_str, "DIRECTO") || strstr(dur_str, "Directo"))) {
+        is_live = 1;
+    }
+    if (is_short) is_live = 0;
 
     append_video_item(videos, capacity, count, video_id, title,
                       (channel && channel[0]) ? channel : (is_short ? "YouTube Shorts" : "YouTube"),
@@ -969,6 +1233,14 @@ static void walk_innertube_json(json_t *node, int depth, int shorts_mode,
             }
             return;
         }
+        json_t *lvm = json_object_get(node, "lockupViewModel");
+        if (json_is_object(lvm)) {
+            int is_sh = is_lockup_short(lvm);
+            if ((shorts_mode == 0 && !is_sh) || (shorts_mode == 1 && is_sh) || shorts_mode == 2) {
+                parse_lockup_view_model(lvm, videos, capacity, count);
+            }
+            return;
+        }
 
         const char *key;
         json_t *val;
@@ -991,6 +1263,265 @@ static void walk_innertube_json(json_t *node, int depth, int shorts_mode,
             walk_innertube_json(val, depth + 1, shorts_mode, videos, capacity, count);
         }
     }
+}
+
+/*
+ * Consulta el endpoint oficial `POST /youtubei/v1/reel/reel_watch_sequence` con `TVHTML5`
+ * (y OAuth 2.0 si hay sesion iniciada) para obtener el feed algoritmico real de Shorts
+ * con soporte de continuacion infinita.
+ */
+static int fetch_reel_watch_sequence_shorts(AuthSession *session,
+                                            const char *hl,
+                                            const char *gl,
+                                            YoutubeVideo *out_videos,
+                                            unsigned int capacity,
+                                            unsigned int *out_count)
+{
+    if (!out_videos || !out_count || *out_count >= capacity) return 0;
+
+    if (session && session->logged_in) {
+        auth_ensure_valid_token(session);
+    }
+
+    unsigned int added_total = 0;
+    const char *safe_gl = sanitize_innertube_gl(gl);
+    char url[256];
+    snprintf(url, sizeof(url), "%s/reel/reel_watch_sequence?prettyPrint=false", INNERTUBE_BASE_URL);
+
+    /* Hasta 2 saltos: si aun no hay continuation, el 1ro obtiene seed + continuation y el 2do trae 10+ Shorts */
+    int max_hops = (s_reel_seq_continuation[0] == '\0') ? 2 : 1;
+    for (int hop = 0; hop < max_hops && *out_count < capacity; hop++) {
+        json_t *req = json_object();
+        json_t *context = json_object();
+        json_t *client = json_object();
+        json_object_set_new(client, "clientName", json_string("TVHTML5"));
+        json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
+        json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
+        json_object_set_new(client, "gl", json_string(safe_gl));
+        json_object_set_new(context, "client", client);
+        json_t *user_obj = json_object();
+        json_object_set_new(user_obj, "enableSafetyMode", json_false());
+        json_object_set_new(user_obj, "lockedSafetyMode", json_false());
+        json_object_set_new(context, "user", user_obj);
+        json_object_set_new(req, "context", context);
+
+        if (s_reel_seq_continuation[0] != '\0') {
+            json_object_set_new(req, "continuation", json_string(s_reel_seq_continuation));
+        } else {
+            json_object_set_new(req, "sequenceParams", json_string("CAE%3D"));
+        }
+
+        char *payload = json_dumps(req, JSON_COMPACT);
+        json_decref(req);
+        if (!payload) break;
+
+        long http_code = 0;
+        InnerTubeBuffer raw_buf = {0};
+        InnerTubeStatus st = execute_innertube_http_post(url, payload, session, IT_CLIENT_TV, &http_code, &raw_buf);
+        if (st == IT_OK && http_code == 401 && session && session->logged_in) {
+            free(raw_buf.data);
+            raw_buf.data = NULL;
+            if (auth_refresh_access_token(session) == AUTH_OK) {
+                st = execute_innertube_http_post(url, payload, session, IT_CLIENT_TV, &http_code, &raw_buf);
+            }
+        }
+        free(payload);
+
+        if (st != IT_OK || http_code != 200 || !raw_buf.data) {
+            free(raw_buf.data);
+            /* Si el token de continuacion expiro, limpiarlo para la proxima peticion */
+            if (http_code == 400 || http_code == 403) {
+                s_reel_seq_continuation[0] = '\0';
+            }
+            break;
+        }
+
+        json_error_t jerr;
+        json_t *root = json_loads(raw_buf.data, 0, &jerr);
+        free(raw_buf.data);
+        if (!root) break;
+
+        const char *next_cont = json_string_value(json_object_get(root, "continuation"));
+        if (next_cont && next_cont[0] && strlen(next_cont) < sizeof(s_reel_seq_continuation)) {
+            snprintf(s_reel_seq_continuation, sizeof(s_reel_seq_continuation), "%s", next_cont);
+        } else {
+            s_reel_seq_continuation[0] = '\0';
+        }
+
+        json_t *entries = json_object_get(root, "entries");
+        unsigned int hop_added = 0;
+        if (json_is_array(entries)) {
+            size_t idx;
+            json_t *ent;
+            json_array_foreach(entries, idx, ent) {
+                if (*out_count >= capacity) break;
+                json_t *cmd = json_object_get(ent, "command");
+                json_t *rep = json_is_object(cmd) ? json_object_get(cmd, "reelWatchEndpoint") : NULL;
+                if (!json_is_object(rep)) continue;
+                const char *vid = json_string_value(json_object_get(rep, "videoId"));
+                if (!vid || strlen(vid) != 11) continue;
+                const char *thumb = extract_thumbnail_url(json_object_get(rep, "thumbnail"));
+                unsigned int before = *out_count;
+                append_video_item(out_videos, capacity, out_count, vid,
+                                  "YouTube Short", "YouTube Shorts",
+                                  NULL, thumb, 45, fallback_short_views(vid), 0);
+                if (*out_count > before) {
+                    hop_added++;
+                    added_total++;
+                }
+            }
+        }
+        json_decref(root);
+
+        vt_log(VT_LOG_INFO, "[InnerTube] reel_watch_sequence (auth=%d) hop=%d +%u shorts (cont=%s)",
+               (session && session->logged_in) ? 1 : 0, hop, hop_added,
+               s_reel_seq_continuation[0] ? "si" : "no");
+
+        /* Si todos los entries de este lote ya estaban vistos pero hay continuacion, hacer 1 salto extra */
+        if (hop_added == 0 && s_reel_seq_continuation[0] != '\0' && max_hops < 2) {
+            max_hops = 2;
+        }
+        if (s_reel_seq_continuation[0] == '\0') break;
+    }
+
+    return (int)added_total;
+}
+
+InnerTubeStatus innertube_fetch_more_shorts(AuthSession *session,
+                                            const char *hl,
+                                            const char *gl,
+                                            YoutubeVideo *out_videos,
+                                            unsigned int capacity,
+                                            unsigned int *out_count)
+{
+    if (!out_videos || capacity == 0 || !out_count) return IT_ERR_JSON;
+    *out_count = 0;
+    s_skip_watched_videos = 1;
+
+    /* 1. Feed oficial infinito de Shorts (`reel_watch_sequence` autenticado si hay sesion) */
+    fetch_reel_watch_sequence_shorts(session, hl, gl, out_videos, capacity, out_count);
+
+    /* 2. Si faltan Shorts y el usuario tiene sesion iniciada, complementar con busqueda TV personalizada */
+    if (*out_count < 4 && session && session->logged_in && s_personal_channel_count > 0) {
+        unsigned int queries_made = 0;
+        unsigned int checked = 0;
+        while (*out_count < capacity && checked < s_personal_channel_count && queries_made < 2) {
+            const char *ch_name = s_personal_channels[s_personal_channel_cursor % s_personal_channel_count];
+            s_personal_channel_cursor = (s_personal_channel_cursor + 1) % s_personal_channel_count;
+            checked++;
+
+            char ch_query[96];
+            snprintf(ch_query, sizeof(ch_query), "%s #shorts", ch_name);
+            void *ch_root = NULL;
+            if (innertube_post_endpoint("search", session, IT_CLIENT_TV, hl, gl,
+                                        NULL, ch_query, NULL, &ch_root) == IT_OK && ch_root) {
+                json_t *chroot = (json_t *)ch_root;
+                walk_innertube_json(chroot, 0, 1, out_videos, capacity, out_count);
+                json_decref(chroot);
+                queries_made++;
+            }
+        }
+    }
+
+    /* 3. Ultimo respaldo solo si no hay sesion iniciada */
+    if (*out_count == 0 && (!session || !session->logged_in)) {
+        void *search_root = NULL;
+        if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
+                                    NULL, "#shorts", NULL, &search_root) == IT_OK && search_root) {
+            json_t *sroot = (json_t *)search_root;
+            walk_innertube_json(sroot, 0, 1, out_videos, capacity, out_count);
+            json_decref(sroot);
+        }
+    }
+
+    s_skip_watched_videos = 0;
+    return (*out_count > 0) ? IT_OK : IT_ERR_NETWORK;
+}
+
+static unsigned int s_guest_home_more_cursor = 0;
+
+InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
+                                          const char *hl,
+                                          const char *gl,
+                                          YoutubeVideo *out_videos,
+                                          unsigned int capacity,
+                                          unsigned int *out_count)
+{
+    if (!out_videos || capacity == 0 || !out_count) return IT_ERR_JSON;
+    *out_count = 0;
+    s_skip_watched_videos = 1;
+
+    if (session && session->logged_in) {
+        s_harvest_personal_channels = 1;
+
+        /* 1. Seguir el token de continuacion real de FEwhat_to_watch en TVHTML5 (hasta 2 saltos si trae muchos Shorts) */
+        for (int hop = 0; hop < 2 && *out_count < 6 && s_tv_home_cont_token[0] != '\0'; hop++) {
+            char prev_tk[1024];
+            snprintf(prev_tk, sizeof(prev_tk), "%s", s_tv_home_cont_token);
+            char cont_param[1040];
+            snprintf(cont_param, sizeof(cont_param), "CONT:%s", s_tv_home_cont_token);
+            s_tv_home_cont_token[0] = '\0';
+
+            void *raw_root = NULL;
+            if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
+                                        NULL, NULL, cont_param, &raw_root) == IT_OK && raw_root) {
+                json_t *root = (json_t *)raw_root;
+                walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                if (s_cached_home_shorts_count > 0) s_cached_home_shorts_auth = 1;
+                extract_browse_continuation(root, 0, prev_tk, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
+                json_decref(root);
+            }
+        }
+
+        /* 2. Si se agoto la continuacion de FEwhat_to_watch, recargar una pagina fresca o consultar canales personales */
+        if (*out_count < 3) {
+            void *raw_root = NULL;
+            if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
+                                        INNERTUBE_BROWSE_HOME, NULL, NULL, &raw_root) == IT_OK && raw_root) {
+                json_t *root = (json_t *)raw_root;
+                walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                extract_browse_continuation(root, 0, NULL, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
+                json_decref(root);
+            }
+        }
+        if (*out_count < 3 && s_personal_channel_count > 0) {
+            const char *ch_name = s_personal_channels[s_personal_channel_cursor % s_personal_channel_count];
+            s_personal_channel_cursor = (s_personal_channel_cursor + 1) % s_personal_channel_count;
+            void *ch_root = NULL;
+            if (innertube_post_endpoint("search", session, IT_CLIENT_TV, hl, gl,
+                                        NULL, ch_name, NULL, &ch_root) == IT_OK && ch_root) {
+                json_t *root = (json_t *)ch_root;
+                walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                json_decref(root);
+            }
+        }
+        s_harvest_personal_channels = 0;
+    } else {
+        static const char * const guest_topics[] = {
+            "tendencias videojuegos", "musica nueva 2026", "tecnologia resena",
+            "deportes resumen", "comedia entretenimiento", "ciencia curiosidades",
+            "cine trailers", "gameplay en vivo"
+        };
+        const char *q = guest_topics[s_guest_home_more_cursor % 8];
+        s_guest_home_more_cursor++;
+        void *search_root = NULL;
+        if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
+                                    NULL, q, NULL, &search_root) == IT_OK && search_root) {
+            json_t *sroot = (json_t *)search_root;
+            walk_innertube_json(sroot, 0, 0, out_videos, capacity, out_count);
+            walk_innertube_json(sroot, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+            json_decref(sroot);
+        }
+    }
+
+    s_skip_watched_videos = 0;
+    vt_log(VT_LOG_INFO, "[InnerTube] Home scroll infinito: +%u videos (cont=%s, shorts_cache=%u)",
+           *out_count, s_tv_home_cont_token[0] ? "si" : "no", s_cached_home_shorts_count);
+    return (*out_count > 0) ? IT_OK : IT_ERR_NETWORK;
 }
 
 InnerTubeStatus innertube_browse(AuthSession *session,
@@ -1039,16 +1570,19 @@ InnerTubeStatus innertube_browse(AuthSession *session,
 
     if (is_shorts_browse) {
         s_skip_watched_videos = 1;
+        int is_shelf_request = (capacity <= 6);
 
         /*
-         * 1. Si el usuario tiene sesion iniciada, TODO el feed de Shorts debe provenir
-         *    de su cuenta autenticada (IT_CLIENT_TV con OAuth 2.0: FEwhat_to_watch,
-         *    sus paginas de continuacion, FEsubscriptions y sus canales recomendados),
-         *    filtrando cualquier Short que ya haya sido visto.
+         * 1. Usuario autenticado con Google OAuth 2.0:
+         *    - Para la estanteria de Inicio (5 tarjetas): usar los Shorts personalizados con titulo
+         *      y vistas extraidos de `FEwhat_to_watch` / `FEsubscriptions` / busqueda TV (`lockupViewModel`).
+         *    - Para la pestana Shorts (reproductor vertical infinito): combinar los Shorts en cache
+         *      con el feed algoritmico oficial `POST /reel/reel_watch_sequence` autenticado de su cuenta!
          */
         if (session && session->logged_in) {
             if (s_cached_home_shorts_auth) {
-                for (unsigned int i = 0; i < s_cached_home_shorts_count && *out_count < capacity; i++) {
+                unsigned int cache_limit = is_shelf_request ? capacity : 6;
+                for (unsigned int i = 0; i < s_cached_home_shorts_count && *out_count < capacity && *out_count < cache_limit; i++) {
                     if (!innertube_is_video_watched(s_cached_home_shorts[i].id) &&
                         !video_already_added(out_videos, *out_count, s_cached_home_shorts[i].id)) {
                         out_videos[(*out_count)++] = s_cached_home_shorts[i];
@@ -1056,61 +1590,25 @@ InnerTubeStatus innertube_browse(AuthSession *session,
                 }
             }
 
-            /* Si solo se pidio la fila rapida de 5 Shorts para Inicio y ya la tenemos, retornar al instante */
-            if (capacity <= 6 && *out_count >= capacity) {
+            /* En la estanteria de Inicio, si ya tenemos los 5 Shorts reales de su Home, retornar al instante */
+            if (is_shelf_request && *out_count >= capacity) {
                 s_skip_watched_videos = 0;
                 return IT_OK;
             }
 
-            s_harvest_personal_channels = 1;
-            char next_cont[1024] = {0};
-            if (s_tv_home_cont_token[0] != '\0') {
-                snprintf(next_cont, sizeof(next_cont), "%s", s_tv_home_cont_token);
-                s_tv_home_cont_token[0] = '\0';
+            /* En la pestana Shorts, alimentar directamente con el feed oficial `reel_watch_sequence` de la cuenta */
+            if (!is_shelf_request && *out_count < capacity) {
+                fetch_reel_watch_sequence_shorts(session, hl, gl, out_videos, capacity, out_count);
+                if (*out_count >= 6) {
+                    s_skip_watched_videos = 0;
+                    return IT_OK;
+                }
             }
 
-            /* Consultar FEwhat_to_watch autenticado en IT_CLIENT_TV */
+            /* Si aun faltan Shorts con titulo para la estanteria de Inicio (o fallo reel_watch_sequence),
+             * consultar FEsubscriptions (1 sola llamada TV OAuth que ahora parsea `lockupViewModel`) */
             if (*out_count < capacity) {
-                void *tv_root = NULL;
-                if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
-                                            INNERTUBE_BROWSE_HOME, NULL, NULL, &tv_root) == IT_OK && tv_root) {
-                    json_t *troot = (json_t *)tv_root;
-                    YoutubeVideo dummy_vids[16];
-                    unsigned int dummy_cnt = 0;
-                    walk_innertube_json(troot, 0, 1, out_videos, capacity, out_count);
-                    walk_innertube_json(troot, 0, 0, dummy_vids, 16, &dummy_cnt);
-                    if (next_cont[0] == '\0') {
-                        extract_browse_continuation(troot, 0, NULL, next_cont, sizeof(next_cont));
-                    }
-                    json_decref(troot);
-                }
-            }
-
-            /* Seguir hasta 2 paginas de continuacion personalizadas de FEwhat_to_watch (IT_CLIENT_TV) */
-            for (int page = 0; page < 2 && *out_count < capacity && next_cont[0] != '\0'; page++) {
-                char prev_tk[1024];
-                snprintf(prev_tk, sizeof(prev_tk), "%s", next_cont);
-                char cont_param[1040];
-                snprintf(cont_param, sizeof(cont_param), "CONT:%s", next_cont);
-                next_cont[0] = '\0';
-                void *c_root = NULL;
-                if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
-                                            NULL, NULL, cont_param, &c_root) == IT_OK && c_root) {
-                    json_t *croot = (json_t *)c_root;
-                    YoutubeVideo dummy_vids[16];
-                    unsigned int dummy_cnt = 0;
-                    walk_innertube_json(croot, 0, 1, out_videos, capacity, out_count);
-                    walk_innertube_json(croot, 0, 0, dummy_vids, 16, &dummy_cnt);
-                    extract_browse_continuation(croot, 0, prev_tk, next_cont, sizeof(next_cont));
-                    json_decref(croot);
-                }
-            }
-            if (next_cont[0] != '\0') {
-                snprintf(s_tv_home_cont_token, sizeof(s_tv_home_cont_token), "%s", next_cont);
-            }
-
-            /* Si aun faltan Shorts (y no es la carga rapida de 5 tarjetas), consultar FEsubscriptions autenticado */
-            if (capacity > 6 && *out_count < capacity) {
+                s_harvest_personal_channels = 1;
                 void *sub_root = NULL;
                 if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
                                             INNERTUBE_BROWSE_SUBSCRIPTIONS, NULL, NULL, &sub_root) == IT_OK && sub_root) {
@@ -1121,19 +1619,18 @@ InnerTubeStatus innertube_browse(AuthSession *session,
                     walk_innertube_json(sroot, 0, 0, dummy_vids, 20, &dummy_cnt);
                     json_decref(sroot);
                 }
+                s_harvest_personal_channels = 0;
             }
-            s_harvest_personal_channels = 0;
 
-            /*
-             * Completar el lote de 24 Shorts consultando exclusivamente Shorts de los canales
-             * recomendados y suscritos del propio usuario con su sesion IT_CLIENT_TV (nunca aleatorios).
-             */
-            if (capacity > 6 && *out_count < capacity && s_personal_channel_count > 0) {
+            /* Complementar con busquedas TV autenticadas de sus canales personales (ahora extrae `lockupViewModel` Shorts!) */
+            unsigned int fast_target = is_shelf_request ? capacity : 10;
+            if (*out_count < fast_target && s_personal_channel_count > 0) {
+                unsigned int max_queries = is_shelf_request ? 2 : 3;
                 unsigned int queries_made = 0;
                 unsigned int checked = 0;
-                while (*out_count < capacity &&
+                while (*out_count < fast_target &&
                        checked < s_personal_channel_count &&
-                       queries_made < 5) {
+                       queries_made < max_queries) {
                     const char *ch_name = s_personal_channels[s_personal_channel_cursor % s_personal_channel_count];
                     s_personal_channel_cursor = (s_personal_channel_cursor + 1) % s_personal_channel_count;
                     checked++;
@@ -1144,14 +1641,21 @@ InnerTubeStatus innertube_browse(AuthSession *session,
                     if (innertube_post_endpoint("search", session, IT_CLIENT_TV, hl, gl,
                                                 NULL, ch_query, NULL, &ch_root) == IT_OK && ch_root) {
                         json_t *chroot = (json_t *)ch_root;
-                        YoutubeVideo ch_shorts[6];
+                        YoutubeVideo ch_shorts[10];
                         unsigned int ch_cnt = 0;
-                        walk_innertube_json(chroot, 0, 2, ch_shorts, 4, &ch_cnt);
+                        walk_innertube_json(chroot, 0, 1, ch_shorts, 10, &ch_cnt);
                         json_decref(chroot);
-                        for (unsigned int k = 0; k < ch_cnt && *out_count < capacity; k++) {
-                            if (!innertube_is_video_watched(ch_shorts[k].id) &&
+
+                        for (unsigned int k = 0; k < ch_cnt; k++) {
+                            if (innertube_is_video_watched(ch_shorts[k].id)) continue;
+                            if (*out_count < capacity &&
                                 !video_already_added(out_videos, *out_count, ch_shorts[k].id)) {
                                 out_videos[(*out_count)++] = ch_shorts[k];
+                            }
+                            if (s_cached_home_shorts_count < 24 &&
+                                !video_already_added(s_cached_home_shorts, s_cached_home_shorts_count, ch_shorts[k].id)) {
+                                s_cached_home_shorts[s_cached_home_shorts_count++] = ch_shorts[k];
+                                s_cached_home_shorts_auth = 1;
                             }
                         }
                         queries_made++;
@@ -1159,29 +1663,37 @@ InnerTubeStatus innertube_browse(AuthSession *session,
                 }
             }
 
-            /* Actualizar la cache de Shorts de Home solo cuando se cargo un lote completo (no la fila de 5) */
-            if (capacity > 6 && *out_count > 0) {
-                s_cached_home_shorts_count = 0;
-                s_cached_home_shorts_auth = 1;
-                for (unsigned int i = 0; i < *out_count && s_cached_home_shorts_count < 24; i++) {
-                    s_cached_home_shorts[s_cached_home_shorts_count++] = out_videos[i];
-                }
+            /* Si en la estanteria de Inicio aun faltan Shorts, completar con `reel_watch_sequence` autenticado */
+            if (*out_count < capacity) {
+                fetch_reel_watch_sequence_shorts(session, hl, gl, out_videos, capacity, out_count);
             }
 
             if (*out_count > 0) {
+                s_cached_home_shorts_auth = 1;
+                for (unsigned int i = 0; i < *out_count && s_cached_home_shorts_count < 24; i++) {
+                    if (!video_already_added(s_cached_home_shorts, s_cached_home_shorts_count, out_videos[i].id)) {
+                        s_cached_home_shorts[s_cached_home_shorts_count++] = out_videos[i];
+                    }
+                }
                 s_skip_watched_videos = 0;
                 return IT_OK;
             }
-        } else if (s_cached_home_shorts_count > 0) {
-            for (unsigned int i = 0; i < s_cached_home_shorts_count && *out_count < capacity; i++) {
-                if (!innertube_is_video_watched(s_cached_home_shorts[i].id) &&
-                    !video_already_added(out_videos, *out_count, s_cached_home_shorts[i].id)) {
-                    out_videos[(*out_count)++] = s_cached_home_shorts[i];
+        } else {
+            if (s_cached_home_shorts_count > 0) {
+                for (unsigned int i = 0; i < s_cached_home_shorts_count && *out_count < capacity; i++) {
+                    if (!innertube_is_video_watched(s_cached_home_shorts[i].id) &&
+                        !video_already_added(out_videos, *out_count, s_cached_home_shorts[i].id)) {
+                        out_videos[(*out_count)++] = s_cached_home_shorts[i];
+                    }
+                }
+                if (is_shelf_request && *out_count >= capacity) {
+                    s_skip_watched_videos = 0;
+                    return IT_OK;
                 }
             }
-            if (capacity <= 6 && *out_count >= capacity) {
-                s_skip_watched_videos = 0;
-                return IT_OK;
+
+            if (!is_shelf_request && *out_count < capacity) {
+                fetch_reel_watch_sequence_shorts(session, hl, gl, out_videos, capacity, out_count);
             }
         }
 
@@ -1194,16 +1706,7 @@ InnerTubeStatus innertube_browse(AuthSession *session,
             if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
                                         NULL, "#shorts", NULL, &search_root) == IT_OK && search_root) {
                 json_t *sroot = (json_t *)search_root;
-                walk_innertube_json(sroot, 0, 2, out_videos, capacity, out_count);
-                json_decref(sroot);
-            }
-        }
-        if (capacity > 6 && *out_count < capacity) {
-            void *search_root = NULL;
-            if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
-                                        NULL, "shorts virales", NULL, &search_root) == IT_OK && search_root) {
-                json_t *sroot = (json_t *)search_root;
-                walk_innertube_json(sroot, 0, 2, out_videos, capacity, out_count);
+                walk_innertube_json(sroot, 0, 1, out_videos, capacity, out_count);
                 json_decref(sroot);
             }
         }
@@ -1696,7 +2199,7 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
     return IT_OK;
 }
 
-static long execute_authenticated_tracking_get(const char *url, const AuthSession *session)
+static long execute_authenticated_tracking_get_once(const char *url, const AuthSession *session)
 {
     if (!url || !url[0] || !session || !session->logged_in || !session->access_token[0]) return 0;
 
@@ -1708,6 +2211,8 @@ static long execute_authenticated_tracking_get(const char *url, const AuthSessio
         "User-Agent: Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version");
     headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
     headers = curl_slist_append(headers, "Referer: https://www.youtube.com/tv");
+    headers = curl_slist_append(headers, "X-YouTube-Client-Name: 7");
+    headers = curl_slist_append(headers, "X-YouTube-Client-Version: 5.20260707");
     headers = curl_slist_append(headers, "X-Goog-AuthUser: 0");
 
     char auth_header[640];
@@ -1718,6 +2223,7 @@ static long execute_authenticated_tracking_get(const char *url, const AuthSessio
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 1L);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, innertube_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&discard_buf);
@@ -1734,6 +2240,45 @@ static long execute_authenticated_tracking_get(const char *url, const AuthSessio
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     return http_code;
+}
+
+static long execute_authenticated_tracking_get(const char *url, AuthSession *session)
+{
+    long code = execute_authenticated_tracking_get_once(url, session);
+    if (code == 401 && session && session->logged_in) {
+        if (auth_refresh_access_token(session) == AUTH_OK) {
+            code = execute_authenticated_tracking_get_once(url, session);
+        }
+    }
+    return code;
+}
+
+/* Extrae el valor crudo (ya URL-encoded) de un parametro query de una URL (ej. ei, vm, of) */
+static int extract_url_query_param(const char *url, const char *param_name, char *out, size_t out_sz)
+{
+    if (!url || !param_name || !out || out_sz == 0) return 0;
+    out[0] = '\0';
+    size_t plen = strlen(param_name);
+    const char *p = strchr(url, '?');
+    if (!p) return 0;
+    p++;
+    while (*p) {
+        if (strncmp(p, param_name, plen) == 0 && p[plen] == '=') {
+            const char *val = p + plen + 1;
+            const char *end = strchr(val, '&');
+            size_t vlen = end ? (size_t)(end - val) : strlen(val);
+            if (vlen > 0 && vlen < out_sz) {
+                memcpy(out, val, vlen);
+                out[vlen] = '\0';
+                return 1;
+            }
+            return 0;
+        }
+        const char *amp = strchr(p, '&');
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
 }
 
 static void generate_unique_cpn(char *out_cpn, const char *video_id)
@@ -1754,6 +2299,71 @@ static void generate_unique_cpn(char *out_cpn, const char *video_id)
     out_cpn[16] = '\0';
 }
 
+static char s_visitor_data[1024] = {0};
+
+static void ensure_visitor_data(void)
+{
+    if (s_visitor_data[0] != '\0') return;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return;
+
+    InnerTubeBuffer raw_buf = {0};
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15");
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://www.youtube.com/sw.js_data");
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, innertube_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&raw_buf);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res == CURLE_OK && http_code == 200 && raw_buf.data && raw_buf.size > 30) {
+        const char *p = raw_buf.data;
+        while ((p = strstr(p, "\"Cg")) != NULL) {
+            const char *start = p + 1;
+            const char *end = strchr(start, '"');
+            if (!end) break;
+            size_t len = (size_t)(end - start);
+            if (len >= 20 && len < sizeof(s_visitor_data)) {
+                int valid = 1;
+                for (size_t i = 0; i < len; i++) {
+                    unsigned char ch = (unsigned char)start[i];
+                    if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                          (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '%' || ch == '=')) {
+                        valid = 0;
+                        break;
+                    }
+                }
+                if (valid) {
+                    memcpy(s_visitor_data, start, len);
+                    s_visitor_data[len] = '\0';
+                    vt_log(VT_LOG_INFO, "[InnerTube] visitorData obtenido (%u chars)", (unsigned int)len);
+                    break;
+                }
+            }
+            p = end + 1;
+        }
+    } else {
+        vt_log(VT_LOG_WARN, "[InnerTube] No se pudo obtener visitorData (curl=%d http=%ld)",
+               (int)res, http_code);
+    }
+
+    if (raw_buf.data) free(raw_buf.data);
+}
+
 static json_t *request_player_tracking_json(AuthSession *session,
                                             const char *video_id,
                                             const char *cpn,
@@ -1771,20 +2381,20 @@ static json_t *request_player_tracking_json(AuthSession *session,
     int is_mobile_client = 0;
 
     if (client_mode == 1) {
-        /* ANDROID_VR: Devuelve streamingData.formats (.mp4 directo sin signatureCipher) */
+        /* ANDROID_VR: Devuelve streamingData (.mp4 / DASH directo sin signatureCipher) */
         json_object_set_new(client, "clientName", json_string("ANDROID_VR"));
-        json_object_set_new(client, "clientVersion", json_string("1.61.48"));
+        json_object_set_new(client, "clientVersion", json_string("1.65.10"));
         json_object_set_new(client, "deviceMake", json_string("Oculus"));
         json_object_set_new(client, "deviceModel", json_string("Quest 3"));
         json_object_set_new(client, "androidSdkVersion", json_integer(32));
         json_object_set_new(client, "osName", json_string("Android"));
         json_object_set_new(client, "osVersion", json_string("12L"));
-        custom_ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        custom_ua = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
         yt_client_id = "28";
-        yt_client_ver = "1.61.48";
+        yt_client_ver = "1.65.10";
         is_mobile_client = 1;
     } else if (client_mode == 4) {
-        /* ANDROID: Cliente oficial de YouTube Android (devuelve itag 18 MP4 directo) */
+        /* ANDROID: Cliente oficial de YouTube Android (devuelve formats + adaptiveFormats DASH directos) */
         json_object_set_new(client, "clientName", json_string("ANDROID"));
         json_object_set_new(client, "clientVersion", json_string("20.10.38"));
         json_object_set_new(client, "androidSdkVersion", json_integer(30));
@@ -1795,37 +2405,87 @@ static json_t *request_player_tracking_json(AuthSession *session,
         yt_client_ver = "20.10.38";
         is_mobile_client = 1;
     } else if (client_mode == 2) {
-        /* IOS: Respaldo movil para streamingData.formats */
+        /* IOS: Respaldo movil para streamingData (formats + adaptiveFormats + HLS) */
         json_object_set_new(client, "clientName", json_string("IOS"));
-        json_object_set_new(client, "clientVersion", json_string("20.10.4"));
+        json_object_set_new(client, "clientVersion", json_string("21.02.3"));
         json_object_set_new(client, "deviceMake", json_string("Apple"));
         json_object_set_new(client, "deviceModel", json_string("iPhone16,2"));
         json_object_set_new(client, "osName", json_string("iPhone"));
         json_object_set_new(client, "osVersion", json_string("18.3.2.22D82"));
-        custom_ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        custom_ua = "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
         yt_client_id = "5";
-        yt_client_ver = "20.10.4";
+        yt_client_ver = "21.02.3";
+        is_mobile_client = 1;
+    } else if (client_mode == 5) {
+        /* VISIONOS: Cliente Apple visionOS de respaldo */
+        json_object_set_new(client, "clientName", json_string("VISIONOS"));
+        json_object_set_new(client, "clientVersion", json_string("1.02"));
+        json_object_set_new(client, "deviceMake", json_string("Apple"));
+        json_object_set_new(client, "deviceModel", json_string("RealityDevice17,1"));
+        json_object_set_new(client, "osName", json_string("visionOS"));
+        json_object_set_new(client, "osVersion", json_string("26.5.23O471"));
+        custom_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+        yt_client_id = "101";
+        yt_client_ver = "1.02";
         is_mobile_client = 1;
     } else if (client_mode == 3) {
-        /* TVHTML5_SIMPLY_EMBEDDED_PLAYER con OAuth: devuelve playabilityStatus="OK" y playbackTracking valido */
+        /* TVHTML5_SIMPLY_EMBEDDED_PLAYER con OAuth */
         json_object_set_new(client, "clientName", json_string("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
         json_object_set_new(client, "clientVersion", json_string("2.0"));
+        json_object_set_new(client, "clientScreen", json_string("EMBED"));
         json_t *tp = json_object();
         json_object_set_new(tp, "embedUrl", json_string("https://www.youtube.com/"));
         json_object_set_new(context, "thirdParty", tp);
         yt_client_id = "85";
         yt_client_ver = "2.0";
-    } else {
+    } else if (client_mode == 6) {
+        /* TV_DOWNGRADED: TVHTML5 5.20260707 con OAuth (sin requerir TV PoToken) */
         json_object_set_new(client, "clientName", json_string("TVHTML5"));
-        json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
+        json_object_set_new(client, "clientVersion", json_string("5.20260707"));
         json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        json_object_set_new(client, "userAgent", json_string("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"));
+        custom_ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
         yt_client_id = "7";
-        yt_client_ver = "7.20240724.13.00";
+        yt_client_ver = "5.20260707";
+    } else if (client_mode == 7) {
+        /* TV_SAMSUNG: TVHTML5 5.20260707 Tizen con OAuth */
+        json_object_set_new(client, "clientName", json_string("TVHTML5"));
+        json_object_set_new(client, "clientVersion", json_string("5.20260707"));
+        json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        json_object_set_new(client, "deviceMake", json_string("Samsung"));
+        json_object_set_new(client, "deviceModel", json_string("UKS9800"));
+        json_object_set_new(client, "osName", json_string("Tizen"));
+        json_object_set_new(client, "osVersion", json_string("2.4.0"));
+        json_object_set_new(client, "userAgent", json_string("Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"));
+        custom_ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
+        yt_client_id = "7";
+        yt_client_ver = "5.20260707";
+    } else {
+        /* TVHTML5 moderno (2026) con Cobalt 25 LTS y OAuth */
+        json_object_set_new(client, "clientName", json_string("TVHTML5"));
+        json_object_set_new(client, "clientVersion", json_string("7.20261214.16.00"));
+        json_object_set_new(client, "clientScreen", json_string("WATCH"));
+        json_object_set_new(client, "userAgent", json_string("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"));
+        custom_ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+        yt_client_id = "7";
+        yt_client_ver = "7.20261214.16.00";
     }
 
     json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
     json_object_set_new(client, "gl", json_string(sanitize_innertube_gl(gl)));
+    if (is_mobile_client) {
+        ensure_visitor_data();
+        if (s_visitor_data[0] != '\0') {
+            json_object_set_new(client, "visitorData", json_string(s_visitor_data));
+        }
+    }
     json_object_set_new(context, "client", client);
+    if (!is_mobile_client) {
+        json_t *user_obj = json_object();
+        json_object_set_new(user_obj, "enableSafetyMode", json_false());
+        json_object_set_new(user_obj, "lockedSafetyMode", json_false());
+        json_object_set_new(context, "user", user_obj);
+    }
     json_object_set_new(req, "context", context);
     json_object_set_new(req, "videoId", json_string(video_id));
     if (cpn && cpn[0] && !is_mobile_client) {
@@ -1838,7 +2498,7 @@ static json_t *request_player_tracking_json(AuthSession *session,
         json_t *pb_ctx = json_object();
         json_t *cpb_ctx = json_object();
         json_object_set_new(cpb_ctx, "html5Preference", json_string("HTML5_PREF_WANTS"));
-        json_object_set_new(cpb_ctx, "signatureTimestamp", json_integer(20040));
+        json_object_set_new(cpb_ctx, "signatureTimestamp", json_integer(20796));
         json_object_set_new(pb_ctx, "contentPlaybackContext", cpb_ctx);
         json_object_set_new(req, "playbackContext", pb_ctx);
     }
@@ -1850,61 +2510,79 @@ static json_t *request_player_tracking_json(AuthSession *session,
     char url[256];
     snprintf(url, sizeof(url), "%s/player?prettyPrint=false", INNERTUBE_BASE_URL);
 
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        free(payload);
-        return NULL;
-    }
-
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: application/json");
-    headers = curl_slist_append(headers, "X-Goog-Api-Format-Version: 2");
-    if (yt_client_id) {
-        char cid_hdr[64];
-        snprintf(cid_hdr, sizeof(cid_hdr), "X-YouTube-Client-Name: %s", yt_client_id);
-        headers = curl_slist_append(headers, cid_hdr);
-    }
-    if (yt_client_ver) {
-        char cver_hdr[64];
-        snprintf(cver_hdr, sizeof(cver_hdr), "X-YouTube-Client-Version: %s", yt_client_ver);
-        headers = curl_slist_append(headers, cver_hdr);
-    }
-    if (custom_ua) {
-        char ua_hdr[256];
-        snprintf(ua_hdr, sizeof(ua_hdr), "User-Agent: %s", custom_ua);
-        headers = curl_slist_append(headers, ua_hdr);
-    } else {
-        headers = curl_slist_append(headers,
-            "User-Agent: Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version");
-        headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
-        headers = curl_slist_append(headers, "Referer: https://www.youtube.com/tv");
-        if (session && session->logged_in && session->access_token[0] != '\0') {
-            char auth_header[640];
-            snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", session->access_token);
-            headers = curl_slist_append(headers, auth_header);
-        }
-    }
-
     InnerTubeBuffer raw_buf = {0};
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, innertube_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&raw_buf);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-
-    CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
+    CURLcode res = CURLE_FAILED_INIT;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        CURL *curl = curl_easy_init();
+        if (!curl) break;
+
+        struct curl_slist *headers = NULL;
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        headers = curl_slist_append(headers, "Accept: application/json");
+        headers = curl_slist_append(headers, "X-Goog-Api-Format-Version: 2");
+        if (yt_client_id) {
+            char cid_hdr[64];
+            snprintf(cid_hdr, sizeof(cid_hdr), "X-YouTube-Client-Name: %s", yt_client_id);
+            headers = curl_slist_append(headers, cid_hdr);
+        }
+        if (yt_client_ver) {
+            char cver_hdr[64];
+            snprintf(cver_hdr, sizeof(cver_hdr), "X-YouTube-Client-Version: %s", yt_client_ver);
+            headers = curl_slist_append(headers, cver_hdr);
+        }
+        if (is_mobile_client && s_visitor_data[0] != '\0') {
+            char vd_hdr[1152];
+            snprintf(vd_hdr, sizeof(vd_hdr), "X-Goog-Visitor-Id: %s", s_visitor_data);
+            headers = curl_slist_append(headers, vd_hdr);
+        }
+        if (custom_ua) {
+            char ua_hdr[320];
+            snprintf(ua_hdr, sizeof(ua_hdr), "User-Agent: %s", custom_ua);
+            headers = curl_slist_append(headers, ua_hdr);
+        } else {
+            headers = curl_slist_append(headers,
+                "User-Agent: Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version");
+        }
+        if (!is_mobile_client) {
+            headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
+            headers = curl_slist_append(headers, "Referer: https://www.youtube.com/tv");
+            if (session && session->logged_in && session->access_token[0] != '\0') {
+                headers = curl_slist_append(headers, "X-Goog-AuthUser: 0");
+                char auth_header[640];
+                snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", session->access_token);
+                headers = curl_slist_append(headers, auth_header);
+            }
+        }
+
+        free(raw_buf.data);
+        memset(&raw_buf, 0, sizeof(raw_buf));
+        curl_easy_setopt(curl, CURLOPT_URL, url);
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, innertube_write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&raw_buf);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+
+        res = curl_easy_perform(curl);
+        http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+
+        if (attempt == 0 && !is_mobile_client && res == CURLE_OK && http_code == 401 &&
+            session && session->logged_in && auth_refresh_access_token(session) == AUTH_OK) {
+            continue;
+        }
+        break;
+    }
     free(payload);
 
     if (res != CURLE_OK || http_code != 200 || !raw_buf.data) {
@@ -1965,11 +2643,16 @@ static json_t *request_reel_item_watch_json(AuthSession *session,
     json_t *client = json_object();
 
     json_object_set_new(client, "clientName", json_string("TVHTML5"));
-    json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
+    json_object_set_new(client, "clientVersion", json_string("5.20260707"));
     json_object_set_new(client, "clientScreen", json_string("WATCH"));
+    json_object_set_new(client, "userAgent", json_string("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"));
     json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
     json_object_set_new(client, "gl", json_string(sanitize_innertube_gl(gl)));
     json_object_set_new(context, "client", client);
+    json_t *user_obj = json_object();
+    json_object_set_new(user_obj, "enableSafetyMode", json_false());
+    json_object_set_new(user_obj, "lockedSafetyMode", json_false());
+    json_object_set_new(context, "user", user_obj);
     json_object_set_new(req, "context", context);
 
     json_t *player_req = json_object();
@@ -1986,6 +2669,7 @@ static json_t *request_reel_item_watch_json(AuthSession *session,
     snprintf(shorts_ref, sizeof(shorts_ref), "https://www.youtube.com/shorts/%s", video_id);
     json_object_set_new(cpb_ctx, "referer", json_string(shorts_ref));
     json_object_set_new(cpb_ctx, "html5Preference", json_string("HTML5_PREF_WANTS"));
+    json_object_set_new(cpb_ctx, "signatureTimestamp", json_integer(20796));
     json_object_set_new(pb_ctx, "contentPlaybackContext", cpb_ctx);
     json_object_set_new(player_req, "playbackContext", pb_ctx);
 
@@ -2047,42 +2731,46 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
 
     json_t *root = NULL;
     const char *play_status = NULL;
+    int got_auth_tracking = 0;
 
-    /* Para Shorts, usar primero el endpoint oficial /reel/reel_item_watch para que YouTube
-     * lo registre en la seccion de "Shorts" del historial y no como video normal. */
+    /*
+     * CRITICO PARA HISTORIAL EN CUENTA DE GOOGLE:
+     * Solo los clientes TV autenticados con `Authorization: Bearer <token>` (y SIN visitorData)
+     * generan parametros `ei`, `vm`, `of` vinculados a la cuenta del usuario.
+     * Probamos `TV_DOWNGRADED` (5.20260707, sin PoToken) -> `TV` moderno (7.20261214.16.00)
+     * -> `TV_SAMSUNG` (5.20260707 Tizen), usando primero `/reel/reel_item_watch` en Shorts.
+     */
+    const char *play_reason = NULL;
+    int used_mode = -1;
+
     if (is_short) {
         root = request_reel_item_watch_json(session, video_id, out_ws->cpn, hl, gl);
         if (root) {
             json_t *ps = json_object_get(root, "playabilityStatus");
             play_status = json_is_object(ps) ? json_string_value(json_object_get(ps, "status")) : NULL;
-        }
-    }
-
-    if (!root || !play_status || strcmp(play_status, "OK") != 0) {
-        /* TVHTML5_SIMPLY_EMBEDDED_PLAYER (modo 3) con OAuth 2.0 devuelve playabilityStatus="OK" y playbackTracking */
-        json_t *emb_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, 3);
-        if (emb_root) {
-            json_t *eps = json_object_get(emb_root, "playabilityStatus");
-            const char *est = json_is_object(eps) ? json_string_value(json_object_get(eps, "status")) : NULL;
-            if ((est && strcmp(est, "OK") == 0) || !root) {
-                if (root) json_decref(root);
-                root = emb_root;
-                play_status = est;
-            } else {
-                json_decref(emb_root);
+            play_reason = json_is_object(ps) ? json_string_value(json_object_get(ps, "reason")) : NULL;
+            if (json_is_object(json_object_get(root, "playbackTracking"))) {
+                got_auth_tracking = 1;
+                used_mode = 99;
             }
         }
     }
 
-    if (!root || !play_status || strcmp(play_status, "OK") != 0) {
-        json_t *tv_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, 0);
+    const int tv_modes[3] = { 6, 0, 7 };
+    for (int m = 0; m < 3 && (!root || !got_auth_tracking || !play_status || strcmp(play_status, "OK") != 0); m++) {
+        json_t *tv_root = request_player_tracking_json(session, video_id, out_ws->cpn, hl, gl, tv_modes[m]);
         if (tv_root) {
             json_t *ps = json_object_get(tv_root, "playabilityStatus");
             const char *st_str = json_is_object(ps) ? json_string_value(json_object_get(ps, "status")) : NULL;
-            if ((st_str && strcmp(st_str, "OK") == 0) || !root) {
+            const char *rs_str = json_is_object(ps) ? json_string_value(json_object_get(ps, "reason")) : NULL;
+            int has_pt = json_is_object(json_object_get(tv_root, "playbackTracking")) ? 1 : 0;
+            if ((has_pt && (!got_auth_tracking || (st_str && strcmp(st_str, "OK") == 0))) || !root) {
                 if (root) json_decref(root);
                 root = tv_root;
                 play_status = st_str;
+                play_reason = rs_str;
+                got_auth_tracking = has_pt;
+                used_mode = tv_modes[m];
             } else {
                 json_decref(tv_root);
             }
@@ -2098,8 +2786,26 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
         if (lstr && atoi(lstr) > 0) {
             len_sec = (unsigned int)atoi(lstr);
         }
+        if (json_is_true(json_object_get(vd, "isLive")) ||
+            (json_is_true(json_object_get(vd, "isLiveContent")) && len_sec == 0)) {
+            out_ws->is_live = 1;
+            len_sec = 0;
+        }
+        const char *vtitle = json_string_value(json_object_get(vd, "title"));
+        if (vtitle && vtitle[0]) {
+            snprintf(out_ws->title, sizeof(out_ws->title), "%s", vtitle);
+        }
+        const char *vauth = json_string_value(json_object_get(vd, "author"));
+        if (vauth && vauth[0]) {
+            snprintf(out_ws->author, sizeof(out_ws->author), "%s", vauth);
+        }
+        const char *vcnt = json_string_value(json_object_get(vd, "viewCount"));
+        if (vcnt && vcnt[0]) {
+            out_ws->view_count = strtoul(vcnt, NULL, 10);
+        }
     }
     out_ws->length_sec = len_sec;
+    out_ws->auth_verified = got_auth_tracking;
 
     json_t *pt = json_object_get(root, "playbackTracking");
     if (json_is_object(pt)) {
@@ -2117,6 +2823,9 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
         if (pb_base && pb_base[0]) {
             format_tracking_url_for_short(pb_base, is_short,
                                           out_ws->playback_url, sizeof(out_ws->playback_url));
+            extract_url_query_param(pb_base, "ei", out_ws->ei, sizeof(out_ws->ei));
+            extract_url_query_param(pb_base, "vm", out_ws->vm, sizeof(out_ws->vm));
+            extract_url_query_param(pb_base, "of", out_ws->of, sizeof(out_ws->of));
         }
 
         json_t *wt_obj = json_object_get(pt, "videostatsWatchtimeUrl");
@@ -2125,79 +2834,113 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
         if (wt_base && wt_base[0]) {
             format_tracking_url_for_short(wt_base, is_short,
                                           out_ws->watchtime_url, sizeof(out_ws->watchtime_url));
+            if (out_ws->ei[0] == '\0') extract_url_query_param(wt_base, "ei", out_ws->ei, sizeof(out_ws->ei));
+            if (out_ws->vm[0] == '\0') extract_url_query_param(wt_base, "vm", out_ws->vm, sizeof(out_ws->vm));
+            if (out_ws->of[0] == '\0') extract_url_query_param(wt_base, "of", out_ws->of, sizeof(out_ws->of));
         }
     }
 
-    out_ws->valid = (out_ws->playback_url[0] != '\0' || out_ws->watchtime_url[0] != '\0') ? 1 : 0;
+    int has_core_params = (out_ws->ei[0] != '\0' && out_ws->vm[0] != '\0' && out_ws->of[0] != '\0');
+    out_ws->valid = (got_auth_tracking && (has_core_params || out_ws->playback_url[0] != '\0' || out_ws->watchtime_url[0] != '\0')) ? 1 : 0;
     vt_log(VT_LOG_INFO,
-           "[InnerTube] Tracking preparado video=%s short=%d playability=%s len=%us valid=%d",
-           video_id, is_short, play_status ? play_status : "?", len_sec, out_ws->valid);
+           "[InnerTube] Tracking preparado video=%s short=%d live=%d modo=%d auth=%d playability=%s reason='%.64s' len=%us params=%d valid=%d",
+           video_id, is_short, out_ws->is_live, used_mode, got_auth_tracking,
+           play_status ? play_status : "?", play_reason ? play_reason : "",
+           len_sec, has_core_params, out_ws->valid);
     json_decref(root);
     return IT_OK;
 }
 
 void innertube_watch_ping(AuthSession *session,
                           InnerTubeWatchSession *ws,
-                          unsigned int watched_sec,
+                          unsigned int start_sec,
+                          unsigned int end_sec,
                           int is_final)
 {
     if (!ws || !ws->valid || !session || !session->logged_in) return;
     auth_ensure_valid_token(session);
 
-    const char *short_extra = ws->is_short ? "&feature=shorts" : "";
-    long ptr_code = 0, pb_code = 0, wt_code = 0;
-
-    if (!ws->playback_sent) {
-        if (ws->ptracking_url[0] != '\0') {
-            char url[1800];
-            snprintf(url, sizeof(url), "%s&cpn=%s&ptk=youtube_none&pltype=content%s",
-                     ws->ptracking_url, ws->cpn, short_extra);
-            ptr_code = execute_authenticated_tracking_get(url, session);
-        }
-        if (ws->playback_url[0] != '\0') {
-            char url[1800];
-            snprintf(url, sizeof(url),
-                     "%s&ver=2&cpn=%s&cmt=0&fmt=18&fs=0&rt=0.5&lact=500&volume=100%s",
-                     ws->playback_url, ws->cpn, short_extra);
-            pb_code = execute_authenticated_tracking_get(url, session);
-        }
-        ws->playback_sent = 1;
-        ws->last_reported_sec = 0;
+    unsigned int et = end_sec;
+    if (!ws->is_live && ws->length_sec > 0 && et > ws->length_sec) {
+        et = ws->length_sec;
     }
+    unsigned int st = start_sec;
+    if (st > et) st = et;
 
-    if (ws->watchtime_url[0] != '\0') {
-        unsigned int et = watched_sec;
-        if (ws->length_sec > 0 && et > ws->length_sec) {
-            et = ws->length_sec;
+    const char *el_param = ws->is_short ? "shortspage" : "detailpage";
+    long pb_code = 0, wt_code = 0;
+
+    if (ws->ei[0] != '\0' && ws->vm[0] != '\0' && ws->of[0] != '\0') {
+        /*
+         * Usar los endpoints oficiales `www.youtube.com/api/stats/playback` y `watchtime`
+         * con `Authorization: Bearer` y los tokens autenticados `ei`, `vm`, `of` de TVHTML5.
+         * - `playback` SIN `final=1` crea el registro de historial sin marcarlo 100% visto.
+         * - `watchtime` reporta exactamente el tramo visto (`st`..`et`) y la posicion real (`cmt`)
+         *   para que otros dispositivos muestren el tiempo exacto visto y no altere el feed.
+         */
+        if (!ws->playback_sent) {
+            char pb_url[1800];
+            if (!ws->is_live && ws->length_sec > 0) {
+                snprintf(pb_url, sizeof(pb_url),
+                         "https://www.youtube.com/api/stats/playback?ns=yt&ver=2"
+                         "&docid=%s&len=%u.0&cmt=%u.0&cpn=%s&ei=%s&vm=%s&of=%s&el=%s",
+                         ws->video_id, ws->length_sec, st, ws->cpn,
+                         ws->ei, ws->vm, ws->of, el_param);
+            } else {
+                snprintf(pb_url, sizeof(pb_url),
+                         "https://www.youtube.com/api/stats/playback?ns=yt&ver=2"
+                         "&docid=%s&cmt=%u.0&cpn=%s&ei=%s&vm=%s&of=%s&el=%s",
+                         ws->video_id, st, ws->cpn,
+                         ws->ei, ws->vm, ws->of, el_param);
+            }
+            pb_code = execute_authenticated_tracking_get(pb_url, session);
+            ws->playback_sent = 1;
         }
-        unsigned int st = ws->last_reported_sec;
-        if (st > et) st = 0;
 
-        char url[1800];
-        if (ws->length_sec > 0) {
-            snprintf(url, sizeof(url),
-                     "%s&ver=2&cpn=%s&st=%u&et=%u&cmt=%u&len=%u&state=%s%s&rt=%u.0&lact=1000&volume=100%s",
-                     ws->watchtime_url, ws->cpn, st, et, et, ws->length_sec,
+        char wt_url[1800];
+        if (!ws->is_live && ws->length_sec > 0) {
+            snprintf(wt_url, sizeof(wt_url),
+                     "https://www.youtube.com/api/stats/watchtime?ns=yt&ver=2"
+                     "&docid=%s&len=%u.0&st=%u.0&et=%u.0&cmt=%u.0&cpn=%s&ei=%s&vm=%s&of=%s&el=%s&state=%s%s",
+                     ws->video_id, ws->length_sec, st, et, et, ws->cpn,
+                     ws->ei, ws->vm, ws->of, el_param,
                      is_final ? "paused" : "playing",
-                     is_final ? "&final=1" : "",
-                     et > 0 ? et : 1,
-                     short_extra);
+                     is_final ? "&final=1" : "");
         } else {
+            snprintf(wt_url, sizeof(wt_url),
+                     "https://www.youtube.com/api/stats/watchtime?ns=yt&ver=2"
+                     "&docid=%s&st=%u.0&et=%u.0&cmt=%u.0&cpn=%s&ei=%s&vm=%s&of=%s&el=%s&live=1&state=%s%s",
+                     ws->video_id, st, et, et, ws->cpn,
+                     ws->ei, ws->vm, ws->of, el_param,
+                     is_final ? "paused" : "playing",
+                     is_final ? "&final=1" : "");
+        }
+        wt_code = execute_authenticated_tracking_get(wt_url, session);
+        ws->last_reported_sec = et;
+    } else {
+        /* Respaldo directo si alguna respuesta no incluyo ei/vm/of parseables */
+        if (!ws->playback_sent && ws->playback_url[0] != '\0') {
+            char url[1800];
+            snprintf(url, sizeof(url), "%s&ver=2&cpn=%s&cmt=%u.0",
+                     ws->playback_url, ws->cpn, st);
+            pb_code = execute_authenticated_tracking_get(url, session);
+            ws->playback_sent = 1;
+        }
+        if (ws->watchtime_url[0] != '\0') {
+            char url[1800];
             snprintf(url, sizeof(url),
-                     "%s&ver=2&cpn=%s&st=%u&et=%u&cmt=%u&state=%s%s&rt=%u.0&lact=1000&volume=100%s",
+                     "%s&ver=2&cpn=%s&st=%u.0&et=%u.0&cmt=%u.0&state=%s%s",
                      ws->watchtime_url, ws->cpn, st, et, et,
                      is_final ? "paused" : "playing",
-                     is_final ? "&final=1" : "",
-                     et > 0 ? et : 1,
-                     short_extra);
+                     is_final ? "&final=1" : "");
+            wt_code = execute_authenticated_tracking_get(url, session);
+            ws->last_reported_sec = et;
         }
-        wt_code = execute_authenticated_tracking_get(url, session);
-        ws->last_reported_sec = et;
     }
 
     vt_log(VT_LOG_INFO,
-           "[InnerTube] Watchtime enviado video=%s short=%d sec=%u final=%d ptr=%ld pb=%ld wt=%ld",
-           ws->video_id, ws->is_short, watched_sec, is_final, ptr_code, pb_code, wt_code);
+           "[InnerTube] Watchtime enviado video=%s short=%d live=%d st=%u et=%u len=%u final=%d pb=%ld wt=%ld",
+           ws->video_id, ws->is_short, ws->is_live, st, et, ws->length_sec, is_final, pb_code, wt_code);
 }
 
 InnerTubeStatus innertube_report_watch(AuthSession *session,
@@ -2210,68 +2953,87 @@ InnerTubeStatus innertube_report_watch(AuthSession *session,
     InnerTubeWatchSession ws;
     if (innertube_watch_init(session, video_id, 0, hl, gl, &ws) == IT_OK && ws.valid) {
         unsigned int sec = (ws.length_sec > 0 && ws.length_sec < 12) ? ws.length_sec : 10;
-        innertube_watch_ping(session, &ws, sec, 1);
+        innertube_watch_ping(session, &ws, 0, sec, 1);
     }
     return IT_OK;
 }
 
 static int pick_best_mp4_from_player_json(json_t *root, unsigned int max_quality,
-                                          char *out_url, size_t out_size)
+                                          char *out_url, size_t out_size,
+                                          char *out_audio_url, size_t audio_size,
+                                          int *out_is_adaptive,
+                                          unsigned int *out_selected_height)
 {
     if (!root || !out_url || out_size == 0) return -1;
+    out_url[0] = '\0';
+    if (out_audio_url && audio_size > 0) out_audio_url[0] = '\0';
+    if (out_is_adaptive) *out_is_adaptive = 0;
+    if (out_selected_height) *out_selected_height = 0;
 
     json_t *sd = json_object_get(root, "streamingData");
     if (!json_is_object(sd)) return -1;
 
-    /* Para directos en vivo, extraer el manifiesto HLS directo de YouTube (.m3u8) */
+    /*
+     * 1. Priorizar hlsManifestUrl (VISIONOS / IOS / directos):
+     *    - En directos en vivo: segmentos MPEG-TS ya muxed (H.264 + AAC).
+     *    - En videos/Shorts (VISIONOS): segmentos HLS sin throttling (~400-650 KB/s,
+     *      sin 403 ni limite de 60s), que http.c muxea en tiempo real a un unico MPEG-TS.
+     */
+    const char *hls_url = json_string_value(json_object_get(sd, "hlsManifestUrl"));
+    if (hls_url && strncmp(hls_url, "https://", 8) == 0) {
+        snprintf(out_url, out_size, "%s", hls_url);
+        if (out_selected_height) *out_selected_height = max_quality;
+        return 0;
+    }
+
     json_t *vd = json_object_get(root, "videoDetails");
     int is_live = (json_is_object(vd) && json_is_true(json_object_get(vd, "isLive")));
     if (is_live) {
-        const char *hls_url = json_string_value(json_object_get(sd, "hlsManifestUrl"));
-        if (hls_url && strncmp(hls_url, "https://", 8) == 0) {
-            snprintf(out_url, out_size, "%s", hls_url);
-            return 0;
-        }
         return -1;
     }
 
+    /* 2. Respaldo: formatos progresivos combinados (formats: itag 18 / 22) */
+    const char *best_prog_url = NULL;
+    unsigned int best_prog_score = 0;
+    unsigned int best_prog_height = 0;
+
     json_t *formats = json_object_get(sd, "formats");
-    if (!json_is_array(formats)) return -1;
+    if (json_is_array(formats)) {
+        size_t idx;
+        json_t *fmt;
+        json_array_foreach(formats, idx, fmt) {
+            const char *url = json_string_value(json_object_get(fmt, "url"));
+            if (!url || !url[0]) continue;
 
-    const char *best_url = NULL;
-    unsigned int best_score = 0;
-    size_t idx;
-    json_t *fmt;
+            const char *mime = json_string_value(json_object_get(fmt, "mimeType"));
+            if (mime && strncmp(mime, "video/mp4", 9) != 0) continue;
 
-    json_array_foreach(formats, idx, fmt) {
-        const char *url = json_string_value(json_object_get(fmt, "url"));
-        if (!url || !url[0]) continue;
+            int itag = (int)json_integer_value(json_object_get(fmt, "itag"));
+            unsigned int h = (unsigned int)json_integer_value(json_object_get(fmt, "height"));
+            unsigned int w = (unsigned int)json_integer_value(json_object_get(fmt, "width"));
+            unsigned int short_side = (w > 0 && h > 0) ? (w < h ? w : h) : h;
+            if (short_side == 0) {
+                short_side = (itag == 22) ? 720 : 360;
+            }
 
-        const char *mime = json_string_value(json_object_get(fmt, "mimeType"));
-        if (mime && strncmp(mime, "video/mp4", 9) != 0) continue;
-
-        int itag = (int)json_integer_value(json_object_get(fmt, "itag"));
-        unsigned int h = (unsigned int)json_integer_value(json_object_get(fmt, "height"));
-        unsigned int w = (unsigned int)json_integer_value(json_object_get(fmt, "width"));
-        unsigned int short_side = (w > 0 && h > 0) ? (w < h ? w : h) : h;
-        if (short_side == 0) {
-            short_side = (itag == 22) ? 720 : 360;
-        }
-
-        unsigned int score = short_side;
-        if (short_side <= max_quality) {
-            score += 1000;
-        }
-        if (score >= best_score) {
-            best_score = score;
-            best_url = url;
+            unsigned int score = short_side;
+            if (short_side <= max_quality) {
+                score += 1000;
+            }
+            if (score >= best_prog_score) {
+                best_prog_score = score;
+                best_prog_url = url;
+                best_prog_height = short_side;
+            }
         }
     }
 
-    if (best_url && best_url[0]) {
-        snprintf(out_url, out_size, "%s", best_url);
+    if (best_prog_url && best_prog_url[0]) {
+        snprintf(out_url, out_size, "%s", best_prog_url);
+        if (out_selected_height) *out_selected_height = best_prog_height;
         return 0;
     }
+
     return -1;
 }
 
@@ -2281,16 +3043,19 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
                                                 const char *hl,
                                                 const char *gl,
                                                 char *out_url,
-                                                size_t out_size)
+                                                size_t out_size,
+                                                char *out_audio_url,
+                                                size_t audio_size)
 {
     if (!video_id || !video_id[0] || !out_url || out_size == 0) return IT_ERR_JSON;
     out_url[0] = '\0';
+    if (out_audio_url && audio_size > 0) out_audio_url[0] = '\0';
 
     char cpn[20];
     generate_unique_cpn(cpn, video_id);
 
-    /* Probar ANDROID (4) primero (mas rapido y confiable), luego ANDROID_VR (1), IOS (2) y TVHTML5 (3) */
-    const int modes[4] = { 4, 1, 2, 3 };
+    /* Probar VISIONOS (5) primero (HTTP 200 directo sin PO token en DASH+HLS), luego IOS (2), ANDROID (4) y ANDROID_VR (1) */
+    const int modes[4] = { 5, 2, 4, 1 };
     for (int i = 0; i < 4; i++) {
         json_t *root = request_player_tracking_json(session, video_id, cpn, hl, gl, modes[i]);
         if (root) {
@@ -2300,15 +3065,31 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
             if (pstat && pstat[0]) {
                 snprintf(pstat_buf, sizeof(pstat_buf), "%s", pstat);
             }
+            /* Si YouTube rechazo el visitorData en cache con LOGIN_REQUIRED, refrescarlo una vez */
+            if (modes[i] == 5 && strcmp(pstat_buf, "LOGIN_REQUIRED") == 0 && s_visitor_data[0] != '\0') {
+                json_decref(root);
+                s_visitor_data[0] = '\0';
+                root = request_player_tracking_json(session, video_id, cpn, hl, gl, modes[i]);
+                if (!root) continue;
+                ps = json_object_get(root, "playabilityStatus");
+                pstat = json_is_object(ps) ? json_string_value(json_object_get(ps, "status")) : NULL;
+                snprintf(pstat_buf, sizeof(pstat_buf), "%s", (pstat && pstat[0]) ? pstat : "?");
+            }
+            int is_adaptive = 0;
+            unsigned int sel_h = 0;
             int ok = pick_best_mp4_from_player_json(root, max_quality > 0 ? max_quality : 720,
-                                                    out_url, out_size);
+                                                    out_url, out_size,
+                                                    out_audio_url, audio_size,
+                                                    &is_adaptive, &sel_h);
             json_decref(root);
             if (ok == 0 && out_url[0] != '\0') {
-                vt_log(VT_LOG_INFO, "[InnerTube] Stream directo MP4 extraido exitosamente (modo=%d status=%s) para %s",
-                       modes[i], pstat_buf, video_id);
+                vt_log(VT_LOG_INFO,
+                       "[InnerTube] Stream directo %s extraido (modo=%d status=%s res=%up) para %s",
+                       is_adaptive ? "DASH(V+A)" : "MP4/HLS",
+                       modes[i], pstat_buf, sel_h, video_id);
                 return IT_OK;
             }
-            vt_log(VT_LOG_INFO, "[InnerTube] Directo modo=%d sin MP4 usable (status=%s) para %s",
+            vt_log(VT_LOG_INFO, "[InnerTube] Directo modo=%d sin stream usable (status=%s) para %s",
                    modes[i], pstat_buf, video_id);
         }
     }

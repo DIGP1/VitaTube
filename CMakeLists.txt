@@ -32,6 +32,11 @@ add_executable(${PROJECT_NAME}
     src/player/video_player.c
 )
 
+target_compile_options(${PROJECT_NAME} PRIVATE
+    -O2
+    -fzero-init-padding-bits=all
+)
+
 target_include_directories(${PROJECT_NAME} PRIVATE
     src
     src/auth
@@ -108,4 +113,11 @@ vita_create_vpk(${PROJECT_NAME}.vpk
     FILE assets/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
     FILE assets/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
     FILE assets/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+    FILE assets/buttons/circulo.png assets/buttons/circulo.png
+    FILE assets/buttons/cuadrado.png assets/buttons/cuadrado.png
+    FILE assets/buttons/direccionales.png assets/buttons/direccionales.png
+    FILE assets/buttons/equis.png assets/buttons/equis.png
+    FILE assets/buttons/select.png assets/buttons/select.png
+    FILE assets/buttons/start.png assets/buttons/start.png
+    FILE assets/buttons/triangulo.png assets/buttons/triangulo.png
 )

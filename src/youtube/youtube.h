@@ -37,7 +37,9 @@ void youtube_logout(void);
 
 /* Consultas a InnerTube (Home, Shorts, Tendencias, Suscripciones, Busqueda) */
 int youtube_home(YoutubeVideo *videos, unsigned int capacity);
+int youtube_more_home(YoutubeVideo *videos, unsigned int capacity);
 int youtube_shorts(YoutubeVideo *videos, unsigned int capacity);
+int youtube_more_shorts(YoutubeVideo *videos, unsigned int capacity);
 int youtube_trending(YoutubeVideo *videos, unsigned int capacity);
 int youtube_subscriptions(YoutubeVideo *videos, unsigned int capacity);
 int youtube_search_videos(const char *query, YoutubeVideo *videos, unsigned int capacity);
@@ -63,6 +65,9 @@ int youtube_streams(const char *video_id, char *response, unsigned int size);
 int youtube_select_stream(const char *json, char *url, unsigned int size,
                           unsigned int *quality);
 int youtube_get_stream_url(const char *video_id, char *url, unsigned int size);
+int youtube_get_stream_urls(const char *video_id,
+                            char *video_url, unsigned int video_size,
+                            char *audio_url, unsigned int audio_size);
 int youtube_get_direct_stream_url(const char *video_id, char *url, unsigned int size);
 int youtube_get_vps_stream_url(const char *video_id, char *url, unsigned int size);
 int youtube_parse_videos(const char *json, YoutubeVideo *videos,
@@ -73,6 +78,8 @@ const char *youtube_region(void);
 const char *youtube_username(void);
 unsigned int youtube_max_quality(void);
 void youtube_set_max_quality(unsigned int quality);
+unsigned int youtube_preferred_fps(void);
+void youtube_set_preferred_fps(unsigned int fps);
 const char *youtube_quality_label(void);
 void youtube_cycle_quality(void);
 int youtube_autoplay(void);

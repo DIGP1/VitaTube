@@ -81,6 +81,31 @@ InnerTubeStatus innertube_search_shorts(AuthSession *session,
                                         unsigned int *out_count);
 
 /*
+ * Obtiene el siguiente lote fresco de Shorts (usando reel/reel_watch_sequence autenticado
+ * con continuacion o busqueda TV personalizada) para scroll infinito sin duplicados.
+ */
+InnerTubeStatus innertube_fetch_more_shorts(AuthSession *session,
+                                            const char *hl,
+                                            const char *gl,
+                                            YoutubeVideo *out_videos,
+                                            unsigned int capacity,
+                                            unsigned int *out_count);
+
+/*
+ * Obtiene el siguiente lote de videos (y Shorts en cache) para scroll infinito en Inicio,
+ * usando el token de continuacion de `FEwhat_to_watch` (TV OAuth) o consultas regionales.
+ */
+InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
+                                          const char *hl,
+                                          const char *gl,
+                                          YoutubeVideo *out_videos,
+                                          unsigned int capacity,
+                                          unsigned int *out_count);
+
+/* Reinicia el estado de continuacion y cache de Shorts (al iniciar/cerrar sesion). */
+void innertube_reset_shorts_feed(void);
+
+/*
  * Consulta https://www.youtube.com/youtubei/v1/next para obtener el canal autor del video/Short,
  * su avatar (imagen de perfil) y la lista de comentarios reales desde InnerTube, liberando toda
  * la memoria JSON al instante.
@@ -112,11 +137,19 @@ int innertube_is_video_watched(const char *video_id);
 typedef struct {
     char video_id[32];
     char cpn[20];
+    char ei[128];
+    char vm[512];
+    char of[128];
+    char title[128];
+    char author[96];
     char ptracking_url[1536];
     char playback_url[1536];
     char watchtime_url[1536];
     unsigned int length_sec;
+    unsigned long view_count;
     int is_short;
+    int is_live;
+    int auth_verified;
     int valid;
     int playback_sent;
     unsigned int last_reported_sec;
@@ -131,7 +164,8 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
 
 void innertube_watch_ping(AuthSession *session,
                           InnerTubeWatchSession *ws,
-                          unsigned int watched_sec,
+                          unsigned int start_sec,
+                          unsigned int end_sec,
                           int is_final);
 
 /*
@@ -145,9 +179,10 @@ InnerTubeStatus innertube_report_watch(AuthSession *session,
                                        const char *gl);
 
 /*
- * Respaldo directo en consola: extrae un enlace directo .mp4 (H.264 + AAC, itag 18/22)
- * desde /youtubei/v1/player (clientes ANDROID_VR / IOS / TVHTML5_SIMPLY_EMBEDDED_PLAYER)
- * cuando el VPS falla o devuelve 0 bytes.
+ * Extraccion directa en consola desde /youtubei/v1/player (ANDROID / IOS / ANDROID_VR / VISIONOS):
+ * - Para directos en vivo: devuelve hlsManifestUrl (.m3u8) en out_url y deja out_audio_url vacio.
+ * - Para videos/Shorts: soporta tanto MP4 progresivo (out_audio_url vacio) como Adaptive DASH
+ *   (video H.264 360p/480p/720p en out_url + pista de audio AAC original en out_audio_url).
  */
 InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
                                                 const char *video_id,
@@ -155,7 +190,9 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
                                                 const char *hl,
                                                 const char *gl,
                                                 char *out_url,
-                                                size_t out_size);
+                                                size_t out_size,
+                                                char *out_audio_url,
+                                                size_t audio_size);
 
 #ifdef __cplusplus
 }
