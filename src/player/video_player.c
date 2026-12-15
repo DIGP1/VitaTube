@@ -25,8 +25,13 @@
 #include <sys/stat.h>
 
 #define CACHE_STREAM_PATH "ux0:data/VitaTube/stream.mp4"
-#define INITIAL_BUFFER_BYTES (768 * 1024) /* 768 KB de buffer para inicio casi inmediato */
-#define INITIAL_BUFFER_BYTES_HLS (256 * 1024) /* 256 KB para directos HLS MPEG-TS (arranque en ~2-3s) */
+#define CACHE_AUDIO_PATH  "ux0:data/VitaTube/audio.m4a"
+#define INITIAL_BUFFER_BYTES (768 * 1024)            /* 768 KB para MP4 progresivo */
+#define INITIAL_BUFFER_BYTES_DASH (512 * 1024)       /* 512 KB para video DASH ftypdash */
+#define INITIAL_BUFFER_BYTES_HLS (256 * 1024)        /* 256 KB para VOD 480p/720p30 y directos HLS */
+#define INITIAL_BUFFER_BYTES_HLS_SHORT (96 * 1024)   /* 96 KB para arranque rapido en Shorts */
+#define INITIAL_BUFFER_BYTES_HLS_720P60 (2560 * 1024)/* 2.5 MB (~2 segs) de colchon inicial para 720p 60fps */
+#define INITIAL_AUDIO_BUFFER_BYTES (128 * 1024)      /* 128 KB para audio AAC separado */
 
 typedef enum PlayerStage {
     PLAYER_STAGE_IDLE = 0,
@@ -49,6 +54,8 @@ static mpv_render_param s_render_params[3];
 static VideoPlayerStatus s_status = VPLAYER_IDLE;
 static PlayerStage s_stage = PLAYER_STAGE_IDLE;
 static char s_current_url[4096] = {0};
+static char s_current_audio_url[4096] = {0};
+static int s_has_separate_audio = 0;
 static char s_current_video_id[32] = {0};
 static char s_error_msg[160] = {0};
 static char s_mpv_fatal_err[160] = {0};
@@ -69,32 +76,36 @@ static uint64_t s_duration_ms = 0;
 static uint64_t s_pending_seek_ms = 0;
 static unsigned int s_current_volume = 80;
 static int s_loop_enabled = 0;
+static int s_obs_seeking = 0;
+static int s_obs_eof = 0;
+static int s_obs_paused = 0;
+static int s_obs_paused_for_cache = 0;
+static int s_obs_core_idle = 0;
+static volatile int s_vts_waiting_buffer = 0;
+static volatile uint64_t s_vts_read_pos = 0;
+static unsigned int s_frames_without_render = 0;
 
-/* Hilo de descarga progresiva */
+/* Hilos de descarga progresiva (video + audio opcional DASH) */
 static SceUID s_download_thread_id = -1;
 static volatile int s_download_stop = 0;
 static volatile int s_download_completed = 0;
 static volatile int s_download_result = 0;
 static volatile unsigned int s_bytes_downloaded = 0;
 
-/* Estado del lector de streaming progresivo para protocolo vts:// */
+static SceUID s_audio_thread_id = -1;
+static volatile int s_audio_completed = 0;
+static volatile int s_audio_result = 0;
+static volatile unsigned int s_audio_bytes_downloaded = 0;
+
+/* Contexto por instancia abierta de protocolo vts:// (soporta vts://stream y vts://audio en paralelo) */
+typedef struct VtsHandle {
+    int is_audio;
+    SceUID fd;
+    int64_t pos;
+    int64_t fd_pos;
+} VtsHandle;
+
 static SceUID s_io_mutex = -1;
-static SceUID s_reader_fd = -1;
-static int64_t s_read_pos = 0;
-
-static void lock_io(void)
-{
-    if (s_io_mutex >= 0) {
-        sceKernelLockMutex(s_io_mutex, 1, NULL);
-    }
-}
-
-static void unlock_io(void)
-{
-    if (s_io_mutex >= 0) {
-        sceKernelUnlockMutex(s_io_mutex, 1);
-    }
-}
 
 static void set_player_error(const char *msg)
 {
@@ -141,128 +152,157 @@ static void log_mem_stats(const char *tag)
 
 static int64_t vts_read_fn(void *cookie, char *buf, uint64_t nbytes)
 {
-    (void)cookie;
-    if (!buf || nbytes == 0) return 0;
+    VtsHandle *h = (VtsHandle *)cookie;
+    if (!h || !buf || nbytes == 0) return 0;
     if (s_download_stop) return -1;
 
-    /* Si el lector alcanza el frente de bytes descargados, esperar datos nuevos */
-    while (1) {
-        lock_io();
-        int64_t pos = s_read_pos;
-        unlock_io();
+    const char *path = h->is_audio ? CACHE_AUDIO_PATH : CACHE_STREAM_PATH;
+    volatile unsigned int *bytes_ptr = h->is_audio ? &s_audio_bytes_downloaded : &s_bytes_downloaded;
+    volatile int *completed_ptr = h->is_audio ? &s_audio_completed : &s_download_completed;
+    volatile int *result_ptr = h->is_audio ? &s_audio_result : &s_download_result;
 
-        unsigned int avail_bytes = s_bytes_downloaded;
-        if (pos < (int64_t)avail_bytes) {
-            lock_io();
-            if (s_reader_fd < 0) {
-                s_reader_fd = sceIoOpen(CACHE_STREAM_PATH, SCE_O_RDONLY, 0);
-                if (s_reader_fd < 0) {
-                    unlock_io();
+    /* Si el lector alcanza el frente de bytes descargados, esperar datos nuevos */
+    int wait_loops = 0;
+    while (1) {
+        unsigned int avail_bytes = *bytes_ptr;
+        if (h->pos < (int64_t)avail_bytes) {
+            if (h->fd < 0) {
+                h->fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+                if (h->fd < 0) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
                     return -1;
                 }
+                h->fd_pos = 0;
             }
 
-            int64_t avail = (int64_t)s_bytes_downloaded - s_read_pos;
+            int64_t avail = (int64_t)(*bytes_ptr) - h->pos;
             if (avail > 0) {
                 size_t to_read = (nbytes < (uint64_t)avail) ? (size_t)nbytes : (size_t)avail;
-                if (sceIoLseek(s_reader_fd, (SceOff)s_read_pos, SCE_SEEK_SET) < 0) {
-                    unlock_io();
-                    return -1;
+                if (h->fd_pos != h->pos) {
+                    if (sceIoLseek(h->fd, (SceOff)h->pos, SCE_SEEK_SET) < 0) {
+                        if (!h->is_audio) s_vts_waiting_buffer = 0;
+                        return -1;
+                    }
+                    h->fd_pos = h->pos;
                 }
-                int r = sceIoRead(s_reader_fd, buf, to_read);
+                int r = sceIoRead(h->fd, buf, to_read);
                 if (r > 0) {
-                    s_read_pos += (int64_t)r;
-                    unlock_io();
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    h->pos += (int64_t)r;
+                    h->fd_pos += (int64_t)r;
+                    if (!h->is_audio) s_vts_read_pos = (uint64_t)h->pos;
                     return (int64_t)r;
                 }
-                unlock_io();
-                if (r < 0) return -1;
+                if (r < 0) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return -1;
+                }
                 /* Si r == 0 y aun descargando, esperar a que el SO haga flush y reintentar */
-                if (s_download_completed) return 0;
-                if (s_download_stop) return -1;
+                if (*completed_ptr) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return 0;
+                }
+                if (s_download_stop) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return -1;
+                }
+                wait_loops++;
+                if (!h->is_audio && wait_loops >= 4) s_vts_waiting_buffer = 1;
                 sceKernelDelayThread(15 * 1000);
                 continue;
             }
-            unlock_io();
         }
-        if (s_download_completed) {
-            if (s_download_result <= 0 || avail_bytes == 0) {
+        if (*completed_ptr) {
+            if (!h->is_audio) s_vts_waiting_buffer = 0;
+            if (*result_ptr <= 0 || avail_bytes == 0) {
                 return -1;
             }
             return 0; /* Fin de archivo real */
         }
         if (s_download_stop) {
+            if (!h->is_audio) s_vts_waiting_buffer = 0;
             return -1;
         }
+        wait_loops++;
+        if (!h->is_audio && wait_loops >= 4) s_vts_waiting_buffer = 1;
         sceKernelDelayThread(15 * 1000); /* 15 ms */
     }
 }
 
 static int64_t vts_seek_fn(void *cookie, int64_t offset)
 {
-    (void)cookie;
-    if (offset < 0) return MPV_ERROR_UNSUPPORTED;
+    VtsHandle *h = (VtsHandle *)cookie;
+    if (!h || offset < 0) return MPV_ERROR_UNSUPPORTED;
 
-    lock_io();
+    volatile unsigned int *bytes_ptr = h->is_audio ? &s_audio_bytes_downloaded : &s_bytes_downloaded;
     if (offset == 0) {
-        s_read_pos = 0;
-        unlock_io();
+        h->pos = 0;
         return 0;
     }
-    if (offset <= (int64_t)s_bytes_downloaded) {
-        s_read_pos = offset;
-        unlock_io();
+    if (offset <= (int64_t)(*bytes_ptr)) {
+        h->pos = offset;
         return offset;
     }
-    unlock_io();
     return MPV_ERROR_UNSUPPORTED;
 }
 
 static int64_t vts_size_fn(void *cookie)
 {
-    (void)cookie;
-    if (s_download_completed && s_bytes_downloaded > 0) {
-        return (int64_t)s_bytes_downloaded;
+    VtsHandle *h = (VtsHandle *)cookie;
+    if (!h) return MPV_ERROR_UNSUPPORTED;
+
+    volatile unsigned int *bytes_ptr = h->is_audio ? &s_audio_bytes_downloaded : &s_bytes_downloaded;
+    volatile int *completed_ptr = h->is_audio ? &s_audio_completed : &s_download_completed;
+    if (*completed_ptr && *bytes_ptr > 0) {
+        return (int64_t)(*bytes_ptr);
     }
     return MPV_ERROR_UNSUPPORTED;
 }
 
 static void vts_close_fn(void *cookie)
 {
-    (void)cookie;
-    lock_io();
-    if (s_reader_fd >= 0) {
-        sceIoClose(s_reader_fd);
-        s_reader_fd = -1;
+    VtsHandle *h = (VtsHandle *)cookie;
+    if (!h) return;
+    if (h->fd >= 0) {
+        sceIoClose(h->fd);
+        h->fd = -1;
     }
-    unlock_io();
+    free(h);
 }
 
 static int vts_open_fn(void *user_data, char *uri, mpv_stream_cb_info *info)
 {
     (void)user_data;
-    (void)uri;
-    info->cookie = NULL;
+    VtsHandle *h = (VtsHandle *)calloc(1, sizeof(VtsHandle));
+    if (!h) return MPV_ERROR_NOMEM;
+
+    h->is_audio = (uri && strstr(uri, "audio") != NULL) ? 1 : 0;
+    h->fd = -1;
+    h->pos = 0;
+    h->fd_pos = 0;
+
+    int completed = h->is_audio ? s_audio_completed : s_download_completed;
+
+    info->cookie = h;
     info->read_fn = vts_read_fn;
     /*
      * Mientras la descarga progresiva sigue en curso, declarar el stream como
      * NO-seekable (seek_fn = NULL) para que libavformat/mov empiece a reproducir
-     * inmediatamente tras leer el atomo 'moov' sin intentar saltar al final de 'mdat'.
+     * inmediatamente tras leer 'moov' sin intentar saltar al final de 'mdat'.
      * Cuando la descarga ya termino (ej. loop local o video corto), habilitamos seek completo.
      */
-    info->seek_fn = s_download_completed ? vts_seek_fn : NULL;
+    info->seek_fn = completed ? vts_seek_fn : NULL;
     info->size_fn = vts_size_fn;
     info->close_fn = vts_close_fn;
     info->cancel_fn = NULL;
-
-    lock_io();
-    s_read_pos = 0;
-    if (s_reader_fd >= 0) {
-        sceIoClose(s_reader_fd);
-        s_reader_fd = -1;
-    }
-    unlock_io();
     return 0;
+}
+
+static void set_mpv_external_audio(int enable)
+{
+    /* Deshabilitado: los streams HLS VOD ahora se muxean a un unico MPEG-TS en http.c,
+     * evitando mpv_set_property("audio-files", MPV_FORMAT_NODE) que provocaba C2-12828-1. */
+    (void)enable;
 }
 
 /* Callback de actualización de cuadro invocado por libmpv */
@@ -270,37 +310,6 @@ static void on_mpv_render_update(void *ctx)
 {
     (void)ctx;
     s_redraw_needed = 1;
-}
-
-static int extract_video_id_from_stream_url(const char *url, char *out_id, size_t id_sz)
-{
-    if (!url || !out_id || id_sz < 12) return -1;
-    out_id[0] = '\0';
-
-    const char *p = strstr(url, "/stream/");
-    if (p) {
-        p += 8;
-        size_t i = 0;
-        while (p[i] && p[i] != '.' && p[i] != '?' && p[i] != '/' && i + 1 < id_sz) {
-            out_id[i] = p[i];
-            i++;
-        }
-        out_id[i] = '\0';
-        if (strlen(out_id) == 11) return 0;
-    }
-
-    p = strstr(url, "v=");
-    if (p) {
-        p += 2;
-        size_t i = 0;
-        while (p[i] && p[i] != '&' && p[i] != '?' && p[i] != '/' && i + 1 < id_sz) {
-            out_id[i] = p[i];
-            i++;
-        }
-        out_id[i] = '\0';
-        if (strlen(out_id) == 11) return 0;
-    }
-    return -1;
 }
 
 static int downloader_thread(SceSize args, void *arg)
@@ -311,53 +320,34 @@ static int downloader_thread(SceSize args, void *arg)
     mkdir("ux0:data/VitaTube", 0777);
     remove(CACHE_STREAM_PATH);
 
+    s_vts_read_pos = 0;
+    http_set_stream_read_pos(&s_vts_read_pos, &s_vts_waiting_buffer);
     int total = http_download_file(s_current_url, CACHE_STREAM_PATH,
                                    &s_download_stop, &s_bytes_downloaded);
-
-    /*
-     * Respaldo Hibrido Bidireccional:
-     * - Si el enlace directo de YouTube (https://) fallo o dio 403/0 bytes -> caer automaticamente al VPS.
-     * - Si el enlace del VPS (http://) fallo o dio 0 bytes -> caer automaticamente a extraccion directa.
-     */
-    if (total < 10000 && !s_download_stop) {
-        char vid_id[32] = {0};
-        if (s_current_video_id[0] != '\0') {
-            snprintf(vid_id, sizeof(vid_id), "%s", s_current_video_id);
-        } else {
-            extract_video_id_from_stream_url(s_current_url, vid_id, sizeof(vid_id));
-        }
-
-        if (vid_id[0] != '\0') {
-            static char fallback_url[4096];
-            fallback_url[0] = '\0';
-            int is_direct = (strncmp(s_current_url, "https://", 8) == 0);
-            int got_fb = -1;
-
-            if (is_direct) {
-                vt_log(VT_LOG_WARN,
-                       "[VideoPlayer] Descarga directa de YouTube devolvio %d bytes; activando respaldo VPS para %s...",
-                       total, vid_id);
-                got_fb = youtube_get_vps_stream_url(vid_id, fallback_url, sizeof(fallback_url));
-            } else {
-                vt_log(VT_LOG_WARN,
-                       "[VideoPlayer] Stream del VPS devolvio %d bytes; activando extraccion directa InnerTube para %s...",
-                       total, vid_id);
-                got_fb = youtube_get_direct_stream_url(vid_id, fallback_url, sizeof(fallback_url));
-            }
-
-            if (got_fb == 0 && fallback_url[0] != '\0' && !s_download_stop) {
-                s_bytes_downloaded = 0;
-                remove(CACHE_STREAM_PATH);
-                total = http_download_file(fallback_url, CACHE_STREAM_PATH,
-                                           &s_download_stop, &s_bytes_downloaded);
-            }
-        }
-    }
+    http_set_stream_read_pos(NULL, NULL);
 
     s_download_result = total;
     s_download_completed = 1;
 
-    vt_log(VT_LOG_INFO, "[VideoPlayer] Descarga de stream completada (%d bytes)", total);
+    vt_log(VT_LOG_INFO, "[VideoPlayer] Descarga de video completada (%d bytes)", total);
+    return 0;
+}
+
+static int audio_downloader_thread(SceSize args, void *arg)
+{
+    (void)args;
+    (void)arg;
+
+    mkdir("ux0:data/VitaTube", 0777);
+    remove(CACHE_AUDIO_PATH);
+
+    int total = http_download_file(s_current_audio_url, CACHE_AUDIO_PATH,
+                                   &s_download_stop, &s_audio_bytes_downloaded);
+
+    s_audio_result = total;
+    s_audio_completed = 1;
+
+    vt_log(VT_LOG_INFO, "[VideoPlayer] Descarga de audio completada (%d bytes)", total);
     return 0;
 }
 
@@ -382,13 +372,16 @@ static int ensure_mpv_initialized(void)
         }
         vt_log(VT_LOG_INFO, "[VideoPlayer] Paso 1.2: mpv_create() OK: %p", s_mpv);
 
-        /* Opciones de decodificación y rendimiento optimizadas para PS Vita */
-        mpv_set_option_string(s_mpv, "vd-lavc-threads", "2");
-        mpv_set_option_string(s_mpv, "framedrop", "yes");
+        /* Decodificacion por hardware nativa de PS Vita (SceVideodec + GXM zero-copy)
+         * con respaldo limpio a software (3 nucleos) y filtrado completo sin pixelacion */
+        mpv_set_option_string(s_mpv, "hwdec", "auto");
+        mpv_set_option_string(s_mpv, "hwdec-codecs", "h264");
+        mpv_set_option_string(s_mpv, "vd-lavc-dr", "yes");
+        mpv_set_option_string(s_mpv, "vd-lavc-threads", "3");
+        mpv_set_option_string(s_mpv, "framedrop", "vo");
         mpv_set_option_string(s_mpv, "video-sync", "audio");
-        mpv_set_option_string(s_mpv, "video-latency-hacks", "yes");
-        mpv_set_option_string(s_mpv, "demuxer-lavf-probesize", "524288");
-        mpv_set_option_string(s_mpv, "demuxer-lavf-analyzeduration", "1.5");
+        mpv_set_option_string(s_mpv, "demuxer-lavf-probesize", "262144");
+        mpv_set_option_string(s_mpv, "demuxer-lavf-analyzeduration", "1.0");
         mpv_set_option_string(s_mpv, "demuxer-lavf-probescore", "24");
         mpv_set_option_string(s_mpv, "keep-open", "yes");
         mpv_set_option_string(s_mpv, "keepaspect", "no");
@@ -417,6 +410,14 @@ static int ensure_mpv_initialized(void)
             return -1;
         }
         mpv_request_log_messages(s_mpv, "warn");
+        /* Observar propiedades de forma asincrona para evitar bloqueos de mpv_get_property en cada frame */
+        mpv_observe_property(s_mpv, 1, "time-pos", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(s_mpv, 2, "duration", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(s_mpv, 3, "pause", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 4, "eof-reached", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 5, "seeking", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 6, "paused-for-cache", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 7, "core-idle", MPV_FORMAT_FLAG);
         vt_log(VT_LOG_INFO, "[VideoPlayer] Paso 1.4: mpv_initialize() OK");
 
         int cb_ret = mpv_stream_cb_add_ro(s_mpv, "vts", NULL, vts_open_fn);
@@ -550,9 +551,9 @@ void video_player_shutdown(void)
     vt_log(VT_LOG_INFO, "[VideoPlayer] Shutdown completado");
 }
 
-int video_player_open(const char *stream_url)
+int video_player_open_av(const char *video_url, const char *audio_url)
 {
-    if (!stream_url || !stream_url[0]) {
+    if (!video_url || !video_url[0]) {
         set_player_error("URL de stream vacia o invalida");
         return -1;
     }
@@ -564,22 +565,22 @@ int video_player_open(const char *stream_url)
         return -1;
     }
 
-    lock_io();
-    if (s_reader_fd >= 0) {
-        sceIoClose(s_reader_fd);
-        s_reader_fd = -1;
-    }
-    s_read_pos = 0;
-    unlock_io();
-
     s_download_stop = 0;
     s_download_completed = 0;
     s_download_result = 0;
     s_bytes_downloaded = 0;
+    s_audio_completed = 0;
+    s_audio_result = 0;
+    s_audio_bytes_downloaded = 0;
+    s_has_separate_audio = (audio_url && audio_url[0] != '\0') ? 1 : 0;
+
     s_status = VPLAYER_BUFFERING;
     s_stage = PLAYER_STAGE_DOWNLOADING;
     s_current_time_ms = 0;
     s_duration_ms = 0;
+    s_obs_seeking = 0;
+    s_obs_eof = 0;
+    s_obs_paused = 0;
     s_has_rendered_frame = 0;
     s_first_frame_logged = 0;
     s_file_loaded = 0;
@@ -592,35 +593,65 @@ int video_player_open(const char *stream_url)
     s_notice_msg[0] = '\0';
     s_notice_timer = 0;
 
-    strncpy(s_current_url, stream_url, sizeof(s_current_url) - 1);
+    strncpy(s_current_url, video_url, sizeof(s_current_url) - 1);
     s_current_url[sizeof(s_current_url) - 1] = '\0';
 
-    vt_log(VT_LOG_INFO, "[VideoPlayer] Abriendo stream URL (buffer progresivo)...");
+    if (s_has_separate_audio) {
+        strncpy(s_current_audio_url, audio_url, sizeof(s_current_audio_url) - 1);
+        s_current_audio_url[sizeof(s_current_audio_url) - 1] = '\0';
+        vt_log(VT_LOG_INFO, "[VideoPlayer] Abriendo stream DASH (video + audio separados)...");
+    } else {
+        s_current_audio_url[0] = '\0';
+        vt_log(VT_LOG_INFO, "[VideoPlayer] Abriendo stream URL (buffer progresivo)...");
+    }
 
+    /* Fijar el hilo de descarga/muxing al Nucleo 2 para no interrumpir GXM 60fps (Nucleo 0) ni mpv (Nucleo 1) */
     s_download_thread_id = sceKernelCreateThread("VitaTubeDownloader",
                                                  downloader_thread,
-                                                 0x10000100,
+                                                 170,
                                                  256 * 1024,
-                                                 0, 0, NULL);
+                                                 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (s_download_thread_id < 0) {
+        s_download_thread_id = sceKernelCreateThread("VitaTubeDownloader",
+                                                     downloader_thread,
+                                                     170,
+                                                     256 * 1024,
+                                                     0, 0, NULL);
+    }
     if (s_download_thread_id >= 0) {
         sceKernelStartThread(s_download_thread_id, 0, NULL);
     } else {
-        vt_log(VT_LOG_ERROR, "[VideoPlayer] Error al crear hilo de descarga");
+        vt_log(VT_LOG_ERROR, "[VideoPlayer] Error al crear hilo de descarga de video");
         set_player_error("No se pudo iniciar el hilo de descarga");
         return -1;
+    }
+
+    if (s_has_separate_audio) {
+        s_audio_thread_id = sceKernelCreateThread("VitaTubeAudioDL",
+                                                  audio_downloader_thread,
+                                                  0x10000100,
+                                                  192 * 1024,
+                                                  0, 0, NULL);
+        if (s_audio_thread_id >= 0) {
+            sceKernelStartThread(s_audio_thread_id, 0, NULL);
+        } else {
+            vt_log(VT_LOG_WARN, "[VideoPlayer] Error al crear hilo de descarga de audio");
+            s_has_separate_audio = 0;
+            s_audio_completed = 1;
+        }
     }
 
     return 0;
 }
 
+int video_player_open(const char *stream_url)
+{
+    return video_player_open_av(stream_url, NULL);
+}
+
 void video_player_close(void)
 {
-    if (s_download_thread_id >= 0) {
-        s_download_stop = 1;
-        sceKernelWaitThreadEnd(s_download_thread_id, NULL, NULL);
-        sceKernelDeleteThread(s_download_thread_id);
-        s_download_thread_id = -1;
-    }
+    s_download_stop = 1;
 
     if (s_mpv) {
         int pause_flag = 0;
@@ -628,15 +659,20 @@ void video_player_close(void)
         mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
         const char *cmd[] = {"stop", NULL};
         mpv_command(s_mpv, cmd);
+        set_mpv_external_audio(0);
     }
 
-    lock_io();
-    if (s_reader_fd >= 0) {
-        sceIoClose(s_reader_fd);
-        s_reader_fd = -1;
+    if (s_download_thread_id >= 0) {
+        sceKernelWaitThreadEnd(s_download_thread_id, NULL, NULL);
+        sceKernelDeleteThread(s_download_thread_id);
+        s_download_thread_id = -1;
     }
-    s_read_pos = 0;
-    unlock_io();
+
+    if (s_audio_thread_id >= 0) {
+        sceKernelWaitThreadEnd(s_audio_thread_id, NULL, NULL);
+        sceKernelDeleteThread(s_audio_thread_id);
+        s_audio_thread_id = -1;
+    }
 
     if (s_ui_audio_suspended) {
         s_ui_audio_suspended = 0;
@@ -655,8 +691,21 @@ void video_player_close(void)
     s_current_time_ms = 0;
     s_duration_ms = 0;
     s_pending_seek_ms = 0;
+    s_obs_seeking = 0;
+    s_obs_eof = 0;
+    s_obs_paused = 0;
+    s_obs_paused_for_cache = 0;
+    s_obs_core_idle = 0;
+    s_vts_waiting_buffer = 0;
+    s_vts_read_pos = 0;
+    s_frames_without_render = 0;
     s_bytes_downloaded = 0;
     s_download_completed = 0;
+    s_audio_bytes_downloaded = 0;
+    s_audio_completed = 0;
+    s_audio_result = 0;
+    s_has_separate_audio = 0;
+    s_current_audio_url[0] = '\0';
     s_redraw_needed = 0;
     s_error_msg[0] = '\0';
     s_mpv_fatal_err[0] = '\0';
@@ -690,6 +739,8 @@ void video_player_toggle_pause(void)
         video_player_pause();
     } else if (s_status == VPLAYER_PAUSED) {
         video_player_play();
+    } else if (s_status == VPLAYER_COMPLETED && s_bytes_downloaded > 0) {
+        video_player_restart_from_buffer();
     }
 }
 
@@ -814,18 +865,23 @@ void video_player_restart_from_buffer(void)
     vt_log(VT_LOG_INFO, "[VideoPlayer] Reiniciando reproduccion desde buffer local (%u bytes)...",
            s_bytes_downloaded);
 
-    lock_io();
-    s_read_pos = 0;
-    unlock_io();
-
     s_current_time_ms = 0;
     s_has_queued_seek = 0;
     s_seek_debounce_frames = 0;
+    s_obs_seeking = 0;
+    s_obs_eof = 0;
+    s_obs_paused = 0;
+    s_obs_paused_for_cache = 0;
+    s_obs_core_idle = 0;
+    s_vts_waiting_buffer = 0;
+    s_vts_read_pos = 0;
+    s_frames_without_render = 0;
     s_seek_grace_frames = 25;
 
     int pause_flag = 0;
     mpv_set_property_string(s_mpv, "pause", "no");
     mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+    set_mpv_external_audio(s_has_separate_audio && s_audio_bytes_downloaded > 0);
 
     const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
     if (mpv_command(s_mpv, cmd) >= 0) {
@@ -869,6 +925,20 @@ int video_player_has_frame(void)
     return (s_has_rendered_frame && (s_status == VPLAYER_PLAYING || s_status == VPLAYER_PAUSED));
 }
 
+int video_player_is_rebuffering(void)
+{
+    if (s_status == VPLAYER_BUFFERING) return 1;
+    if (s_status == VPLAYER_PLAYING && !s_obs_paused && !s_obs_eof) {
+        if (!s_has_rendered_frame) return 1;
+        if (s_obs_paused_for_cache) return 1;
+        if (s_vts_waiting_buffer && !s_download_completed &&
+            (s_obs_core_idle || s_frames_without_render >= 18)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void video_player_update(void)
 {
     if (s_notice_timer > 0) {
@@ -892,25 +962,42 @@ void video_player_update(void)
     }
 
     /* 1. Comprobar si alcanzamos el buffer inicial o fin de descarga para iniciar reproducción */
-    unsigned int start_threshold = INITIAL_BUFFER_BYTES;
+    unsigned int start_threshold = s_has_separate_audio ? INITIAL_BUFFER_BYTES_DASH : INITIAL_BUFFER_BYTES;
     if (strstr(s_current_url, ".m3u8") != NULL ||
         strstr(s_current_url, "/hls_variant/") != NULL ||
         strstr(s_current_url, "/hls_playlist/") != NULL) {
-        start_threshold = INITIAL_BUFFER_BYTES_HLS;
+        if (s_loop_enabled) {
+            start_threshold = INITIAL_BUFFER_BYTES_HLS_SHORT;
+        } else if (http_is_high_bitrate_stream()) {
+            start_threshold = INITIAL_BUFFER_BYTES_HLS_720P60;
+        } else {
+            start_threshold = INITIAL_BUFFER_BYTES_HLS;
+        }
     }
 
-    if (s_stage == PLAYER_STAGE_DOWNLOADING &&
-        (s_bytes_downloaded >= start_threshold || s_download_completed)) {
+    int video_ready = (s_bytes_downloaded >= start_threshold || s_download_completed);
+    int audio_ready = !s_has_separate_audio ||
+                      (s_audio_bytes_downloaded >= INITIAL_AUDIO_BUFFER_BYTES || s_audio_completed);
 
-        if (s_download_completed && (s_download_result <= 0 || s_bytes_downloaded < 10000)) {
-            vt_log(VT_LOG_ERROR, "[VideoPlayer] Fallo en descarga: ret=%d bytes=%u",
+    if (s_stage == PLAYER_STAGE_DOWNLOADING && video_ready && audio_ready) {
+
+        if (s_download_completed && (s_download_result <= 0 || s_bytes_downloaded < 4096)) {
+            vt_log(VT_LOG_ERROR, "[VideoPlayer] Fallo en descarga de video: ret=%d bytes=%u",
                    s_download_result, s_bytes_downloaded);
-            set_player_error("No se pudo descargar el stream del servidor");
+            set_player_error("No se pudo descargar el stream de YouTube");
             return;
         }
 
-        vt_log(VT_LOG_INFO, "[VideoPlayer] Buffer inicial alcanzado (%u bytes descargados). Arrancando stream vts://...",
-               s_bytes_downloaded);
+        int use_ext_audio = s_has_separate_audio;
+        if (use_ext_audio && s_audio_completed && (s_audio_result <= 0 || s_audio_bytes_downloaded < 1024)) {
+            vt_log(VT_LOG_WARN, "[VideoPlayer] Fallo descarga de audio separado (ret=%d bytes=%u); reproduciendo solo video",
+                   s_audio_result, s_audio_bytes_downloaded);
+            use_ext_audio = 0;
+        }
+
+        vt_log(VT_LOG_INFO,
+               "[VideoPlayer] Buffer inicial alcanzado (video=%u audio=%u bytes). Arrancando vts://...",
+               s_bytes_downloaded, use_ext_audio ? s_audio_bytes_downloaded : 0);
         log_mem_stats("before_loadfile");
 
         if (!s_ui_audio_suspended) {
@@ -922,6 +1009,7 @@ void video_player_update(void)
         snprintf(vol_str, sizeof(vol_str), "%u", s_current_volume);
         mpv_set_property_string(s_mpv, "volume", vol_str);
         mpv_set_property_string(s_mpv, "pause", "no");
+        set_mpv_external_audio(use_ext_audio);
 
         const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
         int err = mpv_command(s_mpv, cmd);
@@ -951,8 +1039,14 @@ void video_player_update(void)
                     clean[sizeof(clean) - 1] = '\0';
                     clean[strcspn(clean, "\r\n")] = '\0';
                     if (clean[0]) {
-                        vt_log(VT_LOG_WARN, "[MPV:%s] %s",
-                               msg->prefix ? msg->prefix : "core", clean);
+                        /* Evitar escribir avisos benignos repetitivos de B-frames al log de ux0:
+                         * desde el hilo principal de render (Core 0) durante reproduccion 60fps */
+                        int is_benign_pts_spam = (strncmp(clean, "Invalid video timestamp:", 24) == 0 ||
+                                                  strncmp(clean, "No video PTS!", 13) == 0);
+                        if (!is_benign_pts_spam) {
+                            vt_log(VT_LOG_WARN, "[MPV:%s] %s",
+                                   msg->prefix ? msg->prefix : "core", clean);
+                        }
                         if (strstr(clean, "Not enough space")) {
                             snprintf(s_mpv_fatal_err, sizeof(s_mpv_fatal_err),
                                      "Sin memoria suficiente para continuar el video");
@@ -974,15 +1068,49 @@ void video_player_update(void)
                 break;
             }
             case MPV_EVENT_FILE_LOADED: {
-                vt_log(VT_LOG_INFO, "[VideoPlayer] MPV_EVENT_FILE_LOADED exitoso");
+                char *hw_cur = mpv_get_property_string(s_mpv, "hwdec-current");
+                char *vcodec = mpv_get_property_string(s_mpv, "video-codec");
+                vt_log(VT_LOG_INFO, "[VideoPlayer] MPV_EVENT_FILE_LOADED exitoso (hwdec=%s codec=%s)",
+                       hw_cur ? hw_cur : "no", vcodec ? vcodec : "?");
+                if (hw_cur) mpv_free(hw_cur);
+                if (vcodec) mpv_free(vcodec);
                 log_mem_stats("file_loaded");
                 int pause_flag = 0;
                 mpv_set_property_string(s_mpv, "pause", "no");
                 mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
                 s_file_loaded = 1;
+                s_obs_eof = 0;
+                s_obs_seeking = 0;
+                s_obs_paused = 0;
                 s_stage = PLAYER_STAGE_PLAYING;
                 s_status = VPLAYER_PLAYING;
                 s_pending_seek_ms = 0;
+                break;
+            }
+            case MPV_EVENT_PROPERTY_CHANGE: {
+                mpv_event_property *prop = (mpv_event_property *)event->data;
+                if (!prop || !prop->data) break;
+                if (event->reply_userdata == 1 && prop->format == MPV_FORMAT_DOUBLE) {
+                    double t = *(double *)prop->data;
+                    if (t >= 0.0 && !s_obs_seeking && s_seek_grace_frames == 0 && !s_has_queued_seek) {
+                        s_current_time_ms = (uint64_t)(t * 1000.0);
+                    }
+                } else if (event->reply_userdata == 2 && prop->format == MPV_FORMAT_DOUBLE) {
+                    double d = *(double *)prop->data;
+                    if (d > 0.0) {
+                        s_duration_ms = (uint64_t)(d * 1000.0);
+                    }
+                } else if (event->reply_userdata == 3 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_paused = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 4 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_eof = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 5 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_seeking = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 6 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_paused_for_cache = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 7 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_core_idle = (*(int *)prop->data) ? 1 : 0;
+                }
                 break;
             }
             case MPV_EVENT_END_FILE: {
@@ -1018,14 +1146,9 @@ void video_player_update(void)
         }
     }
 
-    /* 3. Actualizar tiempo, despachar seek coalescido y verificar estado */
+    /* 3. Actualizar tiempo, despachar seek coalescido y verificar estado (sin bloqueos por frame) */
     if (s_stage == PLAYER_STAGE_PLAYING || s_stage == PLAYER_STAGE_PAUSED) {
-        int seeking = 0;
-        if (mpv_get_property(s_mpv, "seeking", MPV_FORMAT_FLAG, &seeking) < 0) {
-            seeking = 0;
-        }
-
-        if (s_has_queued_seek && s_seek_debounce_frames == 0 && !seeking && s_file_loaded) {
+        if (s_has_queued_seek && s_seek_debounce_frames == 0 && !s_obs_seeking && s_file_loaded) {
             uint64_t target_ms = s_queued_seek_ms;
             s_has_queued_seek = 0;
 
@@ -1044,8 +1167,8 @@ void video_player_update(void)
             }
         }
 
-        int eof_reached = 0;
-        if (mpv_get_property(s_mpv, "eof-reached", MPV_FORMAT_FLAG, &eof_reached) >= 0 && eof_reached) {
+        if (s_obs_eof) {
+            s_obs_eof = 0;
             if (s_mpv_fatal_err[0]) {
                 set_player_error(s_mpv_fatal_err);
                 return;
@@ -1062,40 +1185,38 @@ void video_player_update(void)
             }
         }
 
-        if (!seeking && s_seek_grace_frames == 0 && !s_has_queued_seek) {
-            double time_pos = 0.0;
-            if (mpv_get_property(s_mpv, "time-pos", MPV_FORMAT_DOUBLE, &time_pos) >= 0 && time_pos >= 0.0) {
-                s_current_time_ms = (uint64_t)(time_pos * 1000.0);
-            }
-        }
-
-        double duration = 0.0;
-        if (mpv_get_property(s_mpv, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0 && duration > 0.0) {
-            s_duration_ms = (uint64_t)(duration * 1000.0);
-        }
-
-        int paused = 0;
-        if (mpv_get_property(s_mpv, "pause", MPV_FORMAT_FLAG, &paused) >= 0) {
-            if (paused && s_status == VPLAYER_PLAYING) {
-                s_status = VPLAYER_PAUSED;
-                s_stage = PLAYER_STAGE_PAUSED;
-            } else if (!paused && s_status == VPLAYER_PAUSED) {
-                s_status = VPLAYER_PLAYING;
-                s_stage = PLAYER_STAGE_PLAYING;
-            }
+        if (s_obs_paused && s_status == VPLAYER_PLAYING) {
+            s_status = VPLAYER_PAUSED;
+            s_stage = PLAYER_STAGE_PAUSED;
+        } else if (!s_obs_paused && s_status == VPLAYER_PAUSED) {
+            s_status = VPLAYER_PLAYING;
+            s_stage = PLAYER_STAGE_PLAYING;
         }
     }
 
-    /* 4. Renderizar cuadro al FBO si hay nueva imagen lista */
-    if (s_redraw_needed || (mpv_render_context_update(s_mpv_context) & MPV_RENDER_UPDATE_FRAME)) {
+    /* 4. Renderizar cuadro al FBO solo cuando libmpv reporta frame nuevo */
+    if (s_redraw_needed) {
         s_redraw_needed = 0;
-        mpv_render_context_render(s_mpv_context, s_render_params);
-        mpv_render_context_report_swap(s_mpv_context);
-        s_has_rendered_frame = 1;
-        if (!s_first_frame_logged) {
-            s_first_frame_logged = 1;
-            vt_log(VT_LOG_INFO, "[VideoPlayer] Primer cuadro GXM renderizado correctamente");
+        uint64_t upd = mpv_render_context_update(s_mpv_context);
+        if (upd & MPV_RENDER_UPDATE_FRAME) {
+            mpv_render_context_render(s_mpv_context, s_render_params);
+            mpv_render_context_report_swap(s_mpv_context);
+            s_has_rendered_frame = 1;
+            s_frames_without_render = 0;
+            if (!s_first_frame_logged) {
+                s_first_frame_logged = 1;
+                char *hw_cur = mpv_get_property_string(s_mpv, "hwdec-current");
+                char *vcodec = mpv_get_property_string(s_mpv, "video-codec");
+                vt_log(VT_LOG_INFO, "[VideoPlayer] Primer cuadro GXM renderizado (hwdec=%s codec=%s)",
+                       hw_cur ? hw_cur : "no", vcodec ? vcodec : "?");
+                if (hw_cur) mpv_free(hw_cur);
+                if (vcodec) mpv_free(vcodec);
+            }
         }
+    } else if (s_has_rendered_frame && s_status == VPLAYER_PLAYING && !s_obs_paused) {
+        if (s_frames_without_render < 600) s_frames_without_render++;
+    } else {
+        s_frames_without_render = 0;
     }
 }
 
