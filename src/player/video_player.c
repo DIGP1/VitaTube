@@ -30,7 +30,7 @@
 #define INITIAL_BUFFER_BYTES_DASH (512 * 1024)       /* 512 KB para video DASH ftypdash */
 #define INITIAL_BUFFER_BYTES_HLS (256 * 1024)        /* 256 KB para VOD 480p/720p30 y directos HLS */
 #define INITIAL_BUFFER_BYTES_HLS_SHORT (96 * 1024)   /* 96 KB para arranque rapido en Shorts */
-#define INITIAL_BUFFER_BYTES_HLS_720P60 (1536 * 1024)/* 1.5 MB de colchon inicial para 720p 60fps */
+#define INITIAL_BUFFER_BYTES_HLS_720P60 (2560 * 1024)/* 2.5 MB (~2 segs) de colchon inicial para 720p 60fps */
 #define INITIAL_AUDIO_BUFFER_BYTES (128 * 1024)      /* 128 KB para audio AAC separado */
 
 typedef enum PlayerStage {
@@ -79,6 +79,11 @@ static int s_loop_enabled = 0;
 static int s_obs_seeking = 0;
 static int s_obs_eof = 0;
 static int s_obs_paused = 0;
+static int s_obs_paused_for_cache = 0;
+static int s_obs_core_idle = 0;
+static volatile int s_vts_waiting_buffer = 0;
+static volatile uint64_t s_vts_read_pos = 0;
+static unsigned int s_frames_without_render = 0;
 
 /* Hilos de descarga progresiva (video + audio opcional DASH) */
 static SceUID s_download_thread_id = -1;
@@ -157,12 +162,14 @@ static int64_t vts_read_fn(void *cookie, char *buf, uint64_t nbytes)
     volatile int *result_ptr = h->is_audio ? &s_audio_result : &s_download_result;
 
     /* Si el lector alcanza el frente de bytes descargados, esperar datos nuevos */
+    int wait_loops = 0;
     while (1) {
         unsigned int avail_bytes = *bytes_ptr;
         if (h->pos < (int64_t)avail_bytes) {
             if (h->fd < 0) {
                 h->fd = sceIoOpen(path, SCE_O_RDONLY, 0);
                 if (h->fd < 0) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
                     return -1;
                 }
                 h->fd_pos = 0;
@@ -173,33 +180,51 @@ static int64_t vts_read_fn(void *cookie, char *buf, uint64_t nbytes)
                 size_t to_read = (nbytes < (uint64_t)avail) ? (size_t)nbytes : (size_t)avail;
                 if (h->fd_pos != h->pos) {
                     if (sceIoLseek(h->fd, (SceOff)h->pos, SCE_SEEK_SET) < 0) {
+                        if (!h->is_audio) s_vts_waiting_buffer = 0;
                         return -1;
                     }
                     h->fd_pos = h->pos;
                 }
                 int r = sceIoRead(h->fd, buf, to_read);
                 if (r > 0) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
                     h->pos += (int64_t)r;
                     h->fd_pos += (int64_t)r;
+                    if (!h->is_audio) s_vts_read_pos = (uint64_t)h->pos;
                     return (int64_t)r;
                 }
-                if (r < 0) return -1;
+                if (r < 0) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return -1;
+                }
                 /* Si r == 0 y aun descargando, esperar a que el SO haga flush y reintentar */
-                if (*completed_ptr) return 0;
-                if (s_download_stop) return -1;
+                if (*completed_ptr) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return 0;
+                }
+                if (s_download_stop) {
+                    if (!h->is_audio) s_vts_waiting_buffer = 0;
+                    return -1;
+                }
+                wait_loops++;
+                if (!h->is_audio && wait_loops >= 4) s_vts_waiting_buffer = 1;
                 sceKernelDelayThread(15 * 1000);
                 continue;
             }
         }
         if (*completed_ptr) {
+            if (!h->is_audio) s_vts_waiting_buffer = 0;
             if (*result_ptr <= 0 || avail_bytes == 0) {
                 return -1;
             }
             return 0; /* Fin de archivo real */
         }
         if (s_download_stop) {
+            if (!h->is_audio) s_vts_waiting_buffer = 0;
             return -1;
         }
+        wait_loops++;
+        if (!h->is_audio && wait_loops >= 4) s_vts_waiting_buffer = 1;
         sceKernelDelayThread(15 * 1000); /* 15 ms */
     }
 }
@@ -295,8 +320,11 @@ static int downloader_thread(SceSize args, void *arg)
     mkdir("ux0:data/VitaTube", 0777);
     remove(CACHE_STREAM_PATH);
 
+    s_vts_read_pos = 0;
+    http_set_stream_read_pos(&s_vts_read_pos, &s_vts_waiting_buffer);
     int total = http_download_file(s_current_url, CACHE_STREAM_PATH,
                                    &s_download_stop, &s_bytes_downloaded);
+    http_set_stream_read_pos(NULL, NULL);
 
     s_download_result = total;
     s_download_completed = 1;
@@ -352,7 +380,6 @@ static int ensure_mpv_initialized(void)
         mpv_set_option_string(s_mpv, "vd-lavc-threads", "3");
         mpv_set_option_string(s_mpv, "framedrop", "vo");
         mpv_set_option_string(s_mpv, "video-sync", "audio");
-        mpv_set_option_string(s_mpv, "video-latency-hacks", "yes");
         mpv_set_option_string(s_mpv, "demuxer-lavf-probesize", "262144");
         mpv_set_option_string(s_mpv, "demuxer-lavf-analyzeduration", "1.0");
         mpv_set_option_string(s_mpv, "demuxer-lavf-probescore", "24");
@@ -389,6 +416,8 @@ static int ensure_mpv_initialized(void)
         mpv_observe_property(s_mpv, 3, "pause", MPV_FORMAT_FLAG);
         mpv_observe_property(s_mpv, 4, "eof-reached", MPV_FORMAT_FLAG);
         mpv_observe_property(s_mpv, 5, "seeking", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 6, "paused-for-cache", MPV_FORMAT_FLAG);
+        mpv_observe_property(s_mpv, 7, "core-idle", MPV_FORMAT_FLAG);
         vt_log(VT_LOG_INFO, "[VideoPlayer] Paso 1.4: mpv_initialize() OK");
 
         int cb_ret = mpv_stream_cb_add_ro(s_mpv, "vts", NULL, vts_open_fn);
@@ -576,11 +605,19 @@ int video_player_open_av(const char *video_url, const char *audio_url)
         vt_log(VT_LOG_INFO, "[VideoPlayer] Abriendo stream URL (buffer progresivo)...");
     }
 
+    /* Fijar el hilo de descarga/muxing al Nucleo 2 para no interrumpir GXM 60fps (Nucleo 0) ni mpv (Nucleo 1) */
     s_download_thread_id = sceKernelCreateThread("VitaTubeDownloader",
                                                  downloader_thread,
-                                                 0x10000100,
+                                                 170,
                                                  256 * 1024,
-                                                 0, 0, NULL);
+                                                 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (s_download_thread_id < 0) {
+        s_download_thread_id = sceKernelCreateThread("VitaTubeDownloader",
+                                                     downloader_thread,
+                                                     170,
+                                                     256 * 1024,
+                                                     0, 0, NULL);
+    }
     if (s_download_thread_id >= 0) {
         sceKernelStartThread(s_download_thread_id, 0, NULL);
     } else {
@@ -657,6 +694,11 @@ void video_player_close(void)
     s_obs_seeking = 0;
     s_obs_eof = 0;
     s_obs_paused = 0;
+    s_obs_paused_for_cache = 0;
+    s_obs_core_idle = 0;
+    s_vts_waiting_buffer = 0;
+    s_vts_read_pos = 0;
+    s_frames_without_render = 0;
     s_bytes_downloaded = 0;
     s_download_completed = 0;
     s_audio_bytes_downloaded = 0;
@@ -697,6 +739,8 @@ void video_player_toggle_pause(void)
         video_player_pause();
     } else if (s_status == VPLAYER_PAUSED) {
         video_player_play();
+    } else if (s_status == VPLAYER_COMPLETED && s_bytes_downloaded > 0) {
+        video_player_restart_from_buffer();
     }
 }
 
@@ -827,6 +871,11 @@ void video_player_restart_from_buffer(void)
     s_obs_seeking = 0;
     s_obs_eof = 0;
     s_obs_paused = 0;
+    s_obs_paused_for_cache = 0;
+    s_obs_core_idle = 0;
+    s_vts_waiting_buffer = 0;
+    s_vts_read_pos = 0;
+    s_frames_without_render = 0;
     s_seek_grace_frames = 25;
 
     int pause_flag = 0;
@@ -874,6 +923,20 @@ uint32_t video_player_get_buffered_bytes(void)
 int video_player_has_frame(void)
 {
     return (s_has_rendered_frame && (s_status == VPLAYER_PLAYING || s_status == VPLAYER_PAUSED));
+}
+
+int video_player_is_rebuffering(void)
+{
+    if (s_status == VPLAYER_BUFFERING) return 1;
+    if (s_status == VPLAYER_PLAYING && !s_obs_paused && !s_obs_eof) {
+        if (!s_has_rendered_frame) return 1;
+        if (s_obs_paused_for_cache) return 1;
+        if (s_vts_waiting_buffer && !s_download_completed &&
+            (s_obs_core_idle || s_frames_without_render >= 18)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void video_player_update(void)
@@ -976,8 +1039,14 @@ void video_player_update(void)
                     clean[sizeof(clean) - 1] = '\0';
                     clean[strcspn(clean, "\r\n")] = '\0';
                     if (clean[0]) {
-                        vt_log(VT_LOG_WARN, "[MPV:%s] %s",
-                               msg->prefix ? msg->prefix : "core", clean);
+                        /* Evitar escribir avisos benignos repetitivos de B-frames al log de ux0:
+                         * desde el hilo principal de render (Core 0) durante reproduccion 60fps */
+                        int is_benign_pts_spam = (strncmp(clean, "Invalid video timestamp:", 24) == 0 ||
+                                                  strncmp(clean, "No video PTS!", 13) == 0);
+                        if (!is_benign_pts_spam) {
+                            vt_log(VT_LOG_WARN, "[MPV:%s] %s",
+                                   msg->prefix ? msg->prefix : "core", clean);
+                        }
                         if (strstr(clean, "Not enough space")) {
                             snprintf(s_mpv_fatal_err, sizeof(s_mpv_fatal_err),
                                      "Sin memoria suficiente para continuar el video");
@@ -1037,6 +1106,10 @@ void video_player_update(void)
                     s_obs_eof = (*(int *)prop->data) ? 1 : 0;
                 } else if (event->reply_userdata == 5 && prop->format == MPV_FORMAT_FLAG) {
                     s_obs_seeking = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 6 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_paused_for_cache = (*(int *)prop->data) ? 1 : 0;
+                } else if (event->reply_userdata == 7 && prop->format == MPV_FORMAT_FLAG) {
+                    s_obs_core_idle = (*(int *)prop->data) ? 1 : 0;
                 }
                 break;
             }
@@ -1129,6 +1202,7 @@ void video_player_update(void)
             mpv_render_context_render(s_mpv_context, s_render_params);
             mpv_render_context_report_swap(s_mpv_context);
             s_has_rendered_frame = 1;
+            s_frames_without_render = 0;
             if (!s_first_frame_logged) {
                 s_first_frame_logged = 1;
                 char *hw_cur = mpv_get_property_string(s_mpv, "hwdec-current");
@@ -1139,6 +1213,10 @@ void video_player_update(void)
                 if (vcodec) mpv_free(vcodec);
             }
         }
+    } else if (s_has_rendered_frame && s_status == VPLAYER_PLAYING && !s_obs_paused) {
+        if (s_frames_without_render < 600) s_frames_without_render++;
+    } else {
+        s_frames_without_render = 0;
     }
 }
 

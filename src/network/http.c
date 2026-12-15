@@ -23,8 +23,8 @@ static SceUID s_http_mutex = -1;
 int http_init(void)
 {
     SceNetInitParam net_param;
-    /* 2 MB para sceNet: permite ventanas TCP amplias y 3-4 conexiones TLS en paralelo sin cuellos de botella */
-    static unsigned char net_memory[2 * 1024 * 1024];
+    /* 4 MB para sceNet: amplio margen para ventanas TCP, cambios rapidos de calidad y watchtime */
+    static unsigned char net_memory[4 * 1024 * 1024];
 
     if (s_http_mutex < 0) {
         s_http_mutex = sceKernelCreateMutex("VitaTubeHttpMutex", 0, 0, NULL);
@@ -249,6 +249,8 @@ static volatile int s_avail_quality_count = 0;
 static volatile unsigned int s_active_height = 0;
 static volatile unsigned int s_active_fps = 0;
 static volatile int s_high_bitrate_stream = 0;
+static volatile uint64_t *s_stream_read_pos_ptr = NULL;
+static volatile int *s_stream_urgent_ptr = NULL;
 
 void http_set_preferred_quality(unsigned int max_quality)
 {
@@ -304,6 +306,12 @@ int http_get_active_quality(unsigned int *out_height, unsigned int *out_fps)
 int http_is_high_bitrate_stream(void)
 {
     return s_high_bitrate_stream;
+}
+
+void http_set_stream_read_pos(volatile uint64_t *read_pos_ptr, volatile int *urgent_ptr)
+{
+    s_stream_read_pos_ptr = read_pos_ptr;
+    s_stream_urgent_ptr = urgent_ptr;
 }
 
 static unsigned int canonical_quality_tier(int short_side)
@@ -368,14 +376,17 @@ static int curl_sockopt_rcvbuf_cb(void *clientp, curl_socket_t curlfd, curlsockt
 {
     (void)clientp;
     if (purpose == CURLSOCKTYPE_IPCXN) {
-        int rcvbuf = 256 * 1024;
+        /* 64 KB por socket: evita agotar mbufs de sceNet al cambiar calidad rapidamente */
+        int rcvbuf = 64 * 1024;
         setsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     }
     return CURL_SOCKOPT_OK;
 }
 
-static int curl_fetch_dyn_reuse(CURL *curl, const char *url, const char *ua,
-                                CurlDynBufCtx *ctx, long timeout_sec)
+static int curl_fetch_dyn_reuse_ex(CURL *curl, const char *url, const char *ua,
+                                   CurlDynBufCtx *ctx, long timeout_sec,
+                                   int fresh_connect, curl_off_t max_recv_speed,
+                                   int *out_curl_err, long *out_http_code)
 {
     if (!curl || !url || !ctx) return -1;
     ctx->len = 0;
@@ -388,9 +399,11 @@ static int curl_fetch_dyn_reuse(CURL *curl, const char *url, const char *ua,
     curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_dyn_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)ctx);
-    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 262144L);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
     curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, fresh_connect ? 1L : 0L);
+    curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, max_recv_speed);
     curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, curl_sockopt_rcvbuf_cb);
     curl_easy_setopt(curl, CURLOPT_SOCKOPTDATA, NULL);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -409,10 +422,18 @@ static int curl_fetch_dyn_reuse(CURL *curl, const char *url, const char *ua,
     CURLcode res = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    if (out_curl_err) *out_curl_err = (int)res;
+    if (out_http_code) *out_http_code = code;
     if (res != CURLE_OK || code >= 400 || ctx->len == 0) {
         return -1;
     }
     return (int)ctx->len;
+}
+
+static int curl_fetch_dyn_reuse(CURL *curl, const char *url, const char *ua,
+                                CurlDynBufCtx *ctx, long timeout_sec)
+{
+    return curl_fetch_dyn_reuse_ex(curl, url, ua, ctx, timeout_sec, 0, 0, NULL, NULL);
 }
 
 static void hls_sleep_interruptible(int total_ms, volatile int *stop_flag)
@@ -812,9 +833,10 @@ static uint16_t ts_detect_video_pid(const uint8_t *v_data, size_t v_start, size_
     return 0x0100;
 }
 
-static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux, FILE *fp,
-                                            uint8_t *v_data, size_t v_len,
-                                            const uint8_t *a_data, size_t a_len)
+static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
+                                               uint8_t *v_data, size_t v_len,
+                                               const uint8_t *a_data, size_t a_len,
+                                               int gentle_io)
 {
     if (!mux || !fp || !v_data || v_len < 188) return 0;
 
@@ -833,7 +855,7 @@ static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux, FILE *fp,
     /* Convertir segmento ADTS AAC a paquetes TS */
     size_t a_pkts = (a_data && a_len > 0) ? mux_adts_segment_to_ts_pkts(mux, a_data, a_len) : 0;
 
-    /* Ensamblar todo el segmento en un unico buffer en RAM para escribirlo con 1 solo fwrite() a ux0 */
+    /* Ensamblar todo el segmento en un unico buffer en RAM para escribirlo con pocos fwrite() a ux0 */
     size_t need_out = (total_v_pkts + a_pkts + 4) * 188;
     if (need_out > mux->out_cap) {
         size_t new_cap = mux->out_cap ? mux->out_cap * 2 : (512 * 1024);
@@ -912,7 +934,30 @@ static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux, FILE *fp,
     }
 
     if (out_off == 0) return 0;
-    return fwrite(dst, 1, out_off, fp);
+
+    /* En arranque rapido escribir en bloques de 256 KB; durante reproduccion con colchon,
+     * escribir en bloques suaves de 64 KB con pausa de 4 ms para no saturar ux0: */
+    size_t written_total = 0;
+    const size_t chunk_max = gentle_io ? (64 * 1024) : (256 * 1024);
+    const SceUInt delay_us = gentle_io ? 4000 : 1000;
+    while (written_total < out_off) {
+        size_t rem = out_off - written_total;
+        size_t chunk = (rem > chunk_max) ? chunk_max : rem;
+        size_t w = fwrite(dst + written_total, 1, chunk, fp);
+        if (w == 0) break;
+        written_total += w;
+        if (written_total < out_off) {
+            sceKernelDelayThread(delay_us);
+        }
+    }
+    return written_total;
+}
+
+static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux, FILE *fp,
+                                            uint8_t *v_data, size_t v_len,
+                                            const uint8_t *a_data, size_t a_len)
+{
+    return mux_write_interleaved_segment_ex(mux, fp, v_data, v_len, a_data, a_len, 0);
 }
 
 static int extract_attr_quoted(const char *line, const char *key, char *out, size_t out_sz)
@@ -996,9 +1041,12 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                 int is_bad = (strstr(info_line, "av01") != NULL ||
                               strstr(info_line, "vp09") != NULL ||
                               strstr(info_line, "vp9") != NULL);
+                /* SceVideodec (h264_vita) soporta como maximo alto <= 1088px (ej. 1280x720 o 480x854).
+                 * Un Short vertical 720x1280 excede 1088px de alto y falla hwdec cayendo a CPU con lag. */
+                int exceeds_vita_hwdec = (h > 1080 || w > 1920);
 
-                /* Registrar todas las calidades H.264 reales <= 720p disponibles en este video */
-                if (!is_bad && tier >= 144 && tier <= 720) {
+                /* Registrar todas las calidades H.264 reales compatibles con SceVideodec <= 720p */
+                if (!is_bad && !exceeds_vita_hwdec && tier >= 144 && tier <= 720) {
                     int dup = 0;
                     for (int qi = 0; qi < found_q_count; qi++) {
                         if (found_q[qi].height == tier && found_q[qi].fps == fps_bucket) {
@@ -1029,6 +1077,9 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                     score += 500;
                 } else if (tier > 720) {
                     score -= 8000; /* Evitar 1080p+ en PS Vita */
+                }
+                if (exceeds_vita_hwdec) {
+                    score -= 12000; /* Evitar 720x1280 vertical que rompe hwdec=vita */
                 }
                 /* Respetar preferencia exacta de 30fps vs 60fps cuando el video ofrece ambas */
                 if (s_preferred_fps >= 60) {
@@ -1284,7 +1335,11 @@ static int hls_aud_worker_start(HlsAudWorker *w, const char *ua, volatile int *s
     }
 
     w->thread_id = sceKernelCreateThread("VitaTubeHlsAud", hls_aud_worker_fn,
-                                         0x10000100, 128 * 1024, 0, 0, NULL);
+                                         172, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (w->thread_id < 0) {
+        w->thread_id = sceKernelCreateThread("VitaTubeHlsAud", hls_aud_worker_fn,
+                                             172, 128 * 1024, 0, 0, NULL);
+    }
     if (w->thread_id < 0) {
         sceKernelDeleteSema(w->req_sema);
         sceKernelDeleteSema(w->done_sema);
@@ -1339,12 +1394,12 @@ static void hls_aud_worker_stop(HlsAudWorker *w)
 }
 
 /* ============================================================================
- * Pool paralelo de descarga de segmentos HLS de video (hasta 3 conexiones TLS
- * keep-alive en paralelo + cola ordenada de 6 slots) para saturar el ancho de
- * banda del Wi-Fi de PS Vita y reproducir 720p 60fps sin cortes de buffer.
+ * Pool paralelo de descarga de segmentos HLS de video (2 conexiones TLS
+ * keep-alive en paralelo + cola ordenada de 4 slots): ofrece ~1,600-2,000 KB/s
+ * (3x lo necesario para 720p 60fps) sin saturar CPU ni mbufs de sceNet.
  * ============================================================================ */
-#define HLS_VID_MAX_WORKERS 3
-#define HLS_VID_SLOTS 6
+#define HLS_VID_MAX_WORKERS 2
+#define HLS_VID_SLOTS 4
 
 typedef struct {
     volatile int state; /* 0=LIBRE, 1=DESCARGANDO, 2=LISTO, 3=ERROR */
@@ -1366,6 +1421,7 @@ typedef struct {
     int total_segs;
     int next_fetch_idx;
     int consume_idx;
+    volatile curl_off_t worker_speed_cap;
     HlsVidSlot slots[HLS_VID_SLOTS];
 } HlsVidPool;
 
@@ -1411,12 +1467,24 @@ static int hls_vid_worker_fn(SceSize args, void *argp)
         }
 
         int vlen = -1;
+        int last_cerr = 0;
+        long last_http = 0;
+        curl_off_t speed_cap = pool->worker_speed_cap;
         if (vcurl) {
-            vlen = curl_fetch_dyn_reuse(vcurl, pool->v_segs[my_seg], pool->ua,
-                                        &pool->slots[slot_i].buf, 20L);
+            vlen = curl_fetch_dyn_reuse_ex(vcurl, pool->v_segs[my_seg], pool->ua,
+                                           &pool->slots[slot_i].buf, 20L, 0, speed_cap,
+                                           &last_cerr, &last_http);
+            for (int retry = 0; retry < 2 && vlen <= 0 && !pool->quit && !(pool->stop_flag && *(pool->stop_flag)); retry++) {
+                hls_sleep_interruptible(300, pool->stop_flag);
+                if (pool->quit || (pool->stop_flag && *(pool->stop_flag))) break;
+                /* Forzar conexion fresca en reintentos por si el CDN cerro un keep-alive inactivo */
+                vlen = curl_fetch_dyn_reuse_ex(vcurl, pool->v_segs[my_seg], pool->ua,
+                                               &pool->slots[slot_i].buf, 20L, 1, pool->worker_speed_cap,
+                                               &last_cerr, &last_http);
+            }
             if (vlen <= 0 && !pool->quit && !(pool->stop_flag && *(pool->stop_flag))) {
-                vlen = curl_fetch_dyn_reuse(vcurl, pool->v_segs[my_seg], pool->ua,
-                                            &pool->slots[slot_i].buf, 20L);
+                vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo seg video %d (curl=%d http=%ld)",
+                       my_seg, last_cerr, last_http);
             }
         }
 
@@ -1494,12 +1562,17 @@ static HlsVidPool *hls_vid_pool_start(char **v_segs, int total_segs, const char 
         return NULL;
     }
 
-    int target_workers = (total_segs >= 4) ? HLS_VID_MAX_WORKERS : 2;
+    int target_workers = HLS_VID_MAX_WORKERS;
     for (int i = 0; i < target_workers; i++) {
         char tname[32];
         snprintf(tname, sizeof(tname), "VitaTubeHlsVid%d", i);
+        /* Fijar workers de descarga al Nucleo 2 para aislar Nucleo 0 (GXM 60fps) y Nucleo 1 (mpv) */
         SceUID tid = sceKernelCreateThread(tname, hls_vid_worker_fn,
-                                           0x10000100, 128 * 1024, 0, 0, NULL);
+                                           172, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (tid < 0) {
+            tid = sceKernelCreateThread(tname, hls_vid_worker_fn,
+                                        172, 128 * 1024, 0, 0, NULL);
+        }
         if (tid < 0) break;
         HlsVidPool *ptr = pool;
         if (sceKernelStartThread(tid, sizeof(ptr), &ptr) < 0) {
@@ -1617,12 +1690,18 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
 
                 if (stop_flag && *stop_flag) break;
 
+                uint64_t rpos_now = s_stream_read_pos_ptr ? *s_stream_read_pos_ptr : 0;
+                int playback_started = (rpos_now > 0);
+                int is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
+                int gentle_io = (playback_started && !is_urgent);
+
                 if (slot_state == 2 && vlen > 0) {
                     consecutive_err = 0;
-                    size_t w = mux_write_interleaved_segment(&mux, fp,
-                                                             vid_pool->slots[si].buf.buf, (size_t)vlen,
-                                                             a_ptr,
-                                                             (alen > 0) ? (size_t)alen : 0);
+                    size_t w = mux_write_interleaved_segment_ex(&mux, fp,
+                                                                vid_pool->slots[si].buf.buf, (size_t)vlen,
+                                                                a_ptr,
+                                                                (alen > 0) ? (size_t)alen : 0,
+                                                                gentle_io);
                     if (w > 0) {
                         fflush(fp);
                         total_written += (unsigned int)w;
@@ -1630,6 +1709,47 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
                     }
                 } else {
                     consecutive_err++;
+                }
+
+                if (i == 1) {
+                    SceUInt64 elapsed_us = sceKernelGetProcessTimeWide() - dl_start_us;
+                    unsigned int kbps = (elapsed_us > 1000)
+                        ? (unsigned int)(((uint64_t)total_written * 1000ULL) / (elapsed_us / 1000ULL) / 1024ULL)
+                        : 0;
+                    vt_log(VT_LOG_INFO, "[HTTP-HLS] Arranque VOD: seg 2/%d | %u KB | vel=%u KB/s",
+                           total_segs, total_written / 1024, kbps);
+                }
+
+                /* En cuanto mpv empieza a reproducir (rpos > 0), activar suavizado inmediato
+                 * (450 KB/s por worker = ~900 KB/s en 720p60) para evitar tirones durante los
+                 * primeros 10-15 segundos mientras mpv llena su cache de demuxer. Solo sube a
+                 * velocidad ilimitada si vts_read_fn reporta espera real de buffer (is_urgent). */
+                rpos_now = s_stream_read_pos_ptr ? *s_stream_read_pos_ptr : 0;
+                playback_started = (rpos_now > 0);
+                is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
+                if (playback_started && !is_urgent) {
+                    vid_pool->worker_speed_cap = s_high_bitrate_stream ? (450 * 1024) : (300 * 1024);
+                } else {
+                    vid_pool->worker_speed_cap = 0;
+                }
+
+                /* Control de ritmo (backpressure): mantener hasta ~12 MB en disco por delante
+                 * de la posicion de lectura de mpv (mas 8 MB en RAM de mpv = ~20 MB totales)
+                 * y pausar hasta bajar de ~8 MB para dejar CPU/ux0 completamente libres. */
+                uint64_t ahead_now = ((uint64_t)total_written > rpos_now) ? ((uint64_t)total_written - rpos_now) : 0;
+                if (s_stream_read_pos_ptr && ahead_now >= 12ULL * 1024ULL * 1024ULL) {
+                    while (!stop_flag || !(*stop_flag)) {
+                        uint64_t rpos = *s_stream_read_pos_ptr;
+                        if (rpos >= (uint64_t)total_written ||
+                            ((uint64_t)total_written - rpos) < 8ULL * 1024ULL * 1024ULL) {
+                            break;
+                        }
+                        sceKernelDelayThread(100 * 1000);
+                    }
+                    is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
+                    vid_pool->worker_speed_cap = is_urgent
+                        ? 0
+                        : (s_high_bitrate_stream ? (450 * 1024) : (300 * 1024));
                 }
 
                 /* Prefetch inmediato del siguiente segmento de audio en paralelo */
@@ -1645,15 +1765,6 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
                 vid_pool->consume_idx = i + 1;
                 sceKernelUnlockMutex(vid_pool->mutex, 1);
                 sceKernelSignalSema(vid_pool->free_sema, 1);
-
-                if (i == 1 || ((i + 1) % 10 == 0)) {
-                    SceUInt64 elapsed_us = sceKernelGetProcessTimeWide() - dl_start_us;
-                    unsigned int kbps = (elapsed_us > 1000)
-                        ? (unsigned int)(((uint64_t)total_written * 1000ULL) / (elapsed_us / 1000ULL) / 1024ULL)
-                        : 0;
-                    vt_log(VT_LOG_INFO, "[HTTP-HLS] Progreso VOD: seg %d/%d | %u KB | vel=%u KB/s",
-                           i + 1, total_segs, total_written / 1024, kbps);
-                }
 
                 if (consecutive_err >= 3) break;
             }

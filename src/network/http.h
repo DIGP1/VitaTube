@@ -1,6 +1,8 @@
 #ifndef HTTP_H
 #define HTTP_H
 
+#include <stdint.h>
+
 #define HTTP_RESPONSE_MAX 65536
 #define HTTP_MAX_QUALITIES 12
 
@@ -25,6 +27,7 @@ int http_get_available_qualities(HttpQualityOption *out, int max_count);
 void http_clear_available_qualities(void);
 int http_get_active_quality(unsigned int *out_height, unsigned int *out_fps);
 int http_is_high_bitrate_stream(void);
+void http_set_stream_read_pos(volatile uint64_t *read_pos_ptr, volatile int *urgent_ptr);
 int http_download_file(const char *url, const char *dest_path, volatile int *stop_flag, volatile unsigned int *bytes_downloaded);
 
 #endif

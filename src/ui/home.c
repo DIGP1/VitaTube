@@ -284,6 +284,7 @@ static unsigned int s_watch_last_ping_sec = 0;
 static unsigned int s_watch_playing_frames = 0;
 static unsigned int s_watch_seg_start_sec = 0;
 static unsigned int s_watch_last_pos_sec = 0;
+static int s_watch_short_completed = 0;
 
 static InnerTubeWatchSession s_ping_job_ws;
 static unsigned int s_ping_job_start_sec = 0;
@@ -979,39 +980,62 @@ static void trigger_watch_ping(unsigned int start_sec, unsigned int end_sec, int
     }
 }
 
+static void complete_short_watch_once(unsigned int final_sec)
+{
+    if (!s_watch_has_video || !s_watch_session.is_short || s_watch_short_completed) return;
+
+    unsigned int et = (s_watch_session.length_sec > 0) ? s_watch_session.length_sec : final_sec;
+    if (et == 0) et = s_watch_max_sec;
+
+    if (!s_watch_marked_local && s_watch_current_video.id[0]) {
+        history_add(&s_watch_current_video);
+        youtube_mark_video_watched(s_watch_current_video.id);
+        s_watch_marked_local = 1;
+    }
+    if (s_watch_session.valid && et > 0) {
+        unsigned int st = s_watch_seg_start_sec;
+        if (st > et) st = et;
+        trigger_watch_ping(st, et, 1);
+    }
+    s_watch_short_completed = 1;
+}
+
 static void flush_watch_progress(void)
 {
     if (!s_watch_has_video) return;
 
-    unsigned int real_watched = s_watch_playing_frames / 60;
-    int is_live_now = (player_video_is_live || s_watch_session.is_live) ? 1 : 0;
-    unsigned int cur_sec = is_live_now
-        ? real_watched
-        : (unsigned int)(video_player_get_current_time() / 1000);
-    if (!is_live_now && cur_sec == 0 && s_watch_last_pos_sec > 0) {
-        cur_sec = s_watch_last_pos_sec;
-    }
-    if (!is_live_now && s_watch_session.length_sec > 0 && cur_sec > s_watch_session.length_sec) {
-        cur_sec = s_watch_session.length_sec;
-    }
-
-    unsigned int min_thresh = s_watch_session.is_short ? 3 : 5;
-    if (!is_live_now && s_watch_session.length_sec > 0 && s_watch_session.length_sec < min_thresh) {
-        min_thresh = 2;
-    }
-
-    if (real_watched >= min_thresh) {
-        if (!s_watch_marked_local && s_watch_current_video.id[0]) {
-            history_add(&s_watch_current_video);
-            youtube_mark_video_watched(s_watch_current_video.id);
-            s_watch_marked_local = 1;
+    /* Si este Short ya se vio completo una vez y entro en bucle, no reenviar nada mas */
+    if (!s_watch_short_completed) {
+        unsigned int real_watched = s_watch_playing_frames / 60;
+        int is_live_now = (player_video_is_live || s_watch_session.is_live) ? 1 : 0;
+        unsigned int cur_sec = is_live_now
+            ? real_watched
+            : (unsigned int)(video_player_get_current_time() / 1000);
+        if (!is_live_now && cur_sec == 0 && s_watch_last_pos_sec > 0) {
+            cur_sec = s_watch_last_pos_sec;
         }
-        if (s_watch_session.valid) {
-            unsigned int st = s_watch_seg_start_sec;
-            unsigned int et = cur_sec;
-            if (et == 0 && real_watched > 0) et = real_watched;
-            if (st > et) st = et;
-            trigger_watch_ping(st, et, 1);
+        if (!is_live_now && s_watch_session.length_sec > 0 && cur_sec > s_watch_session.length_sec) {
+            cur_sec = s_watch_session.length_sec;
+        }
+
+        unsigned int min_thresh = s_watch_session.is_short ? 3 : 5;
+        if (!is_live_now && s_watch_session.length_sec > 0 && s_watch_session.length_sec < min_thresh) {
+            min_thresh = 2;
+        }
+
+        if (real_watched >= min_thresh) {
+            if (!s_watch_marked_local && s_watch_current_video.id[0]) {
+                history_add(&s_watch_current_video);
+                youtube_mark_video_watched(s_watch_current_video.id);
+                s_watch_marked_local = 1;
+            }
+            if (s_watch_session.valid) {
+                unsigned int st = s_watch_seg_start_sec;
+                unsigned int et = cur_sec;
+                if (et == 0 && real_watched > 0) et = real_watched;
+                if (st > et) st = et;
+                trigger_watch_ping(st, et, 1);
+            }
         }
     }
 
@@ -1022,6 +1046,7 @@ static void flush_watch_progress(void)
     s_watch_playing_frames = 0;
     s_watch_seg_start_sec = 0;
     s_watch_last_pos_sec = 0;
+    s_watch_short_completed = 0;
     memset(&s_watch_session, 0, sizeof(s_watch_session));
 }
 
@@ -1214,6 +1239,7 @@ static void start_short_playback(unsigned int idx)
     s_watch_playing_frames = 0;
     s_watch_seg_start_sec = 0;
     s_watch_last_pos_sec = 0;
+    s_watch_short_completed = 0;
     memset(&s_watch_session, 0, sizeof(s_watch_session));
     s_watch_session.is_short = 1;
 
@@ -1349,6 +1375,7 @@ static void open_player_for_video(const YoutubeVideo *video)
     s_watch_playing_frames = 0;
     s_watch_seg_start_sec = 0;
     s_watch_last_pos_sec = 0;
+    s_watch_short_completed = 0;
     memset(&s_watch_session, 0, sizeof(s_watch_session));
     s_watch_session.is_short = 0;
     s_watch_session.is_live = (video->is_live || video->duration == 0) ? 1 : 0;
@@ -1556,6 +1583,7 @@ static void update_player(void)
 
     /* Seguimiento de tiempo real visto para reportar al historial de YouTube solo segun lo visto */
     if (s_watch_has_video && video_player_has_frame() &&
+        !(s_watch_session.is_short && s_watch_short_completed) &&
         (player_active || (active_view == 1 && !search_results_active))) {
         VideoPlayerStatus vst = video_player_get_status();
         int is_live_now = (player_video_is_live || s_watch_session.is_live) ? 1 : 0;
@@ -1572,6 +1600,23 @@ static void update_player(void)
             if (!is_live_now && s_watch_session.length_sec > 0 && cur_sec > s_watch_session.length_sec) {
                 cur_sec = s_watch_session.length_sec;
             }
+
+            /* En Shorts en bucle: si el tiempo regresa al inicio desde el final o alcanza el ultimo
+             * segundo, reportar 1 sola vez como visto completo y no volver a reportar en bucles. */
+            if (s_watch_session.is_short && !is_live_now) {
+                int looped_back = (s_watch_last_pos_sec >= 3 && cur_sec + 3 < s_watch_last_pos_sec);
+                int reached_end = (s_watch_session.length_sec >= 3 &&
+                                   real_watched >= 2 &&
+                                   cur_sec + 1 >= s_watch_session.length_sec);
+                if (looped_back || reached_end) {
+                    unsigned int end_mark = (s_watch_session.length_sec > 0)
+                        ? s_watch_session.length_sec
+                        : (s_watch_max_sec > s_watch_last_pos_sec ? s_watch_max_sec : s_watch_last_pos_sec);
+                    complete_short_watch_once(end_mark);
+                    goto watch_tracking_done;
+                }
+            }
+
             /* Si el usuario adelanto o retrocedio manualmente el video, reiniciar inicio de segmento */
             if (!is_live_now && (cur_sec + 3 < s_watch_last_pos_sec || cur_sec > s_watch_last_pos_sec + 5)) {
                 s_watch_seg_start_sec = cur_sec;
@@ -1608,13 +1653,18 @@ static void update_player(void)
                     }
                 }
             }
-        } else if (vst == VPLAYER_COMPLETED && player_active && !is_live_now) {
-            if (s_watch_session.length_sec > 0) {
-                s_watch_last_pos_sec = s_watch_session.length_sec;
+        } else if (vst == VPLAYER_COMPLETED && !is_live_now) {
+            if (s_watch_session.is_short) {
+                complete_short_watch_once(s_watch_max_sec);
+            } else if (player_active) {
+                if (s_watch_session.length_sec > 0) {
+                    s_watch_last_pos_sec = s_watch_session.length_sec;
+                }
+                flush_watch_progress();
             }
-            flush_watch_progress();
         }
     }
+watch_tracking_done: ;
 
     if (player_state == 2) {
         player_state = 0;
@@ -4965,6 +5015,44 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
     }
 }
 
+static unsigned int s_spinner_tick = 0;
+
+/* Animacion circular giratoria estilo YouTube para carga inicial y espera de buffer */
+static void draw_loading_spinner(float cx, float cy, float radius, float stroke, const char *label)
+{
+    vita2d_draw_fill_circle(cx, cy, radius + 12.0f, RGBA8(10, 10, 14, 175));
+
+    const int track_steps = 28;
+    float dot_r = stroke * 0.5f;
+    if (dot_r < 2.0f) dot_r = 2.0f;
+    for (int i = 0; i < track_steps; i++) {
+        float a = ((float)i / (float)track_steps) * 6.2831853f;
+        vita2d_draw_fill_circle(cx + cosf(a) * radius, cy + sinf(a) * radius,
+                                dot_r * 0.85f, RGBA8(255, 255, 255, 42));
+    }
+
+    float head_angle = (float)s_spinner_tick * 0.14f;
+    const int arc_steps = 26;
+    const float arc_sweep = 4.55f;
+    for (int i = 0; i < arc_steps; i++) {
+        float t = (float)i / (float)(arc_steps - 1);
+        float a = head_angle - (1.0f - t) * arc_sweep;
+        unsigned char alpha = (unsigned char)(45.0f + 210.0f * t * t);
+        float r_dot = dot_r * (0.72f + 0.35f * t);
+        vita2d_draw_fill_circle(cx + cosf(a) * radius, cy + sinf(a) * radius,
+                                r_dot, RGBA8(255, 255, 255, alpha));
+    }
+
+    if (label && label[0]) {
+        float lw = font ? (float)vita2d_pgf_text_width(font, 0.54f, label) : 140.0f;
+        float pw = lw + 28.0f;
+        float px = cx - pw * 0.5f;
+        float py = cy + radius + 20.0f;
+        draw_rounded_rectangle(px, py, pw, 28.0f, 14.0f, RGBA8(10, 10, 14, 190));
+        draw_text(cx - lw * 0.5f, py + 19.5f, RGBA8(245, 245, 250, 255), 0.54f, label);
+    }
+}
+
 static void draw_player_screen(void)
 {
     /* 1. Dibujar el video en pantalla completa (960 x 544) */
@@ -4989,24 +5077,29 @@ static void draw_player_screen(void)
     }
 
     int has_error = (player_error_msg[0] != '\0' || st == VPLAYER_ERROR);
+    int is_rebuffering = (!has_error && video_player_is_rebuffering());
     const char *notice_txt = video_player_get_notice();
 
-    /* Mensajes de extraccion de stream o buffering (sin tapar la tarjeta de error) */
+    int show_osd = (player_overlay_timer > 0 || st == VPLAYER_PAUSED ||
+                    player_state == 1 || st == VPLAYER_BUFFERING ||
+                    has_error || player_show_desc || player_show_comments || player_show_settings);
+
+    /* Animacion circular de carga o rebuffering centrada sobre el video */
     if (!has_error) {
+        float spin_y = show_osd ? 185.0f : 262.0f;
         if (player_state == 1) {
             char q_msg[96];
             snprintf(q_msg, sizeof(q_msg), "Cargando stream %s...", youtube_quality_label());
-            draw_rounded_rectangle(270.0f, 180.0f, 420.0f, 54.0f, 10.0f, RGBA8(15, 15, 15, 225));
-            draw_text(300.0f, 214.0f, RGBA8(250, 250, 255, 255), 0.78f, q_msg);
+            draw_loading_spinner(480.0f, spin_y, 26.0f, 6.0f, q_msg);
         } else if (st == VPLAYER_BUFFERING) {
             char buf_info[96];
             snprintf(buf_info, sizeof(buf_info), "Cargando buffer... (%u KB)",
                      video_player_get_buffered_bytes() / 1024);
-            draw_rounded_rectangle(270.0f, 180.0f, 420.0f, 54.0f, 10.0f, RGBA8(15, 15, 15, 225));
-            draw_text(300.0f, 214.0f, RGBA8(250, 250, 255, 255), 0.75f, buf_info);
+            draw_loading_spinner(480.0f, spin_y, 26.0f, 6.0f, buf_info);
         } else if (st == VPLAYER_PLAYING && !video_player_has_frame()) {
-            draw_rounded_rectangle(270.0f, 180.0f, 420.0f, 54.0f, 10.0f, RGBA8(15, 15, 15, 225));
-            draw_text(320.0f, 214.0f, RGBA8(250, 250, 255, 255), 0.75f, "Iniciando reproduccion...");
+            draw_loading_spinner(480.0f, spin_y, 26.0f, 6.0f, "Iniciando reproduccion...");
+        } else if (is_rebuffering) {
+            draw_loading_spinner(480.0f, spin_y, 26.0f, 6.0f, "Cargando buffer...");
         }
 
         if (notice_txt && notice_txt[0]) {
@@ -5018,9 +5111,6 @@ static void draw_player_screen(void)
         }
     }
 
-    int show_osd = (player_overlay_timer > 0 || st == VPLAYER_PAUSED ||
-                    player_state == 1 || st == VPLAYER_BUFFERING ||
-                    has_error || player_show_desc || player_show_comments || player_show_settings);
     if (!show_osd) return;
 
     /* 2. Degradados / Scrims estilo YouTube TV */
@@ -6042,6 +6132,13 @@ static void draw_shorts_phone_view(const YoutubeVideo *v, float prog)
             vita2d_draw_fill_circle(57.5f, fill_len, 5.5f, RGBA8(255, 20, 40, 255));
         }
     }
+
+    /* 5. Indicador circular giratorio si esta cargando o esperando buffer */
+    VideoPlayerStatus pst = video_player_get_status();
+    if (player_error_msg[0] == '\0' && pst != VPLAYER_ERROR &&
+        (player_state == 1 || pst == VPLAYER_BUFFERING || video_player_is_rebuffering())) {
+        draw_loading_spinner(480.0f, 272.0f, 24.0f, 5.5f, NULL);
+    }
 }
 
 /* Calcula el progreso suave [0..1] del Short usando la duracion real fija (sin saltos por buffering MPEG-TS) */
@@ -6189,9 +6286,10 @@ static void draw_shorts_view(void)
         draw_rounded_outline(vx + 16.0f, vy + 210.0f, vw - 32.0f, 92.0f, 10.0f, 1.5f, RGBA8(220, 45, 55, 255));
         draw_text(vx + 32.0f, vy + 242.0f, RGBA8(255, 255, 255, 255), 0.60f, "Error al cargar el Short");
         draw_text_with_buttons(vx + 32.0f, vy + 278.0f, RGBA8(200, 205, 215, 255), 0.50f, "[X] Reintentar   [D] Siguiente");
-    } else if (player_state == 1 || st == VPLAYER_BUFFERING) {
-        draw_rounded_rectangle(vx + 55.0f, vy + 240.0f, 180.0f, 36.0f, 18.0f, RGBA8(15, 15, 15, 210));
-        draw_text(vx + 76.0f, vy + 264.0f, RGBA8(245, 245, 250, 255), 0.56f, "Cargando Short...");
+    } else if (player_state == 1 || st == VPLAYER_BUFFERING || video_player_is_rebuffering()) {
+        const char *sp_lbl = (player_state == 1 || st == VPLAYER_BUFFERING || !video_player_has_frame())
+            ? "Cargando Short..." : "Cargando buffer...";
+        draw_loading_spinner(vx + vw * 0.5f, vy + vh * 0.5f - 10.0f, 22.0f, 5.5f, sp_lbl);
     }
 
     /* Barra de progreso roja en el borde inferior del marco vertical (duracion real fija, sin saltos) */
@@ -6434,6 +6532,7 @@ static void draw_shorts_view(void)
 
 void home_draw(void)
 {
+    s_spinner_tick++;
     vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(15, 15, 15, 255));
 
     if (startup_worker_state == 1 && online_video_count == 0 && loaded_feed_view < 0) {
