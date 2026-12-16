@@ -28,10 +28,11 @@ int video_player_init(void);
 void video_player_shutdown(void);
 
 /**
- * Abre un stream de video desde una URL directa (H.264/AAC MP4).
- * Inicia la descarga progresiva en un hilo de background y el reproductor de hardware SceAvPlayer.
+ * Abre un stream de video desde una URL directa (H.264/AAC MP4 o HLS),
+ * o en modo Adaptive DASH con video_url + audio_url separados.
  */
 int video_player_open(const char *stream_url);
+int video_player_open_av(const char *video_url, const char *audio_url);
 
 /**
  * Detiene la reproduccion y cancela cualquier descarga activa.
@@ -47,6 +48,9 @@ void video_player_toggle_pause(void);
 void video_player_seek(int64_t delta_seconds);
 void video_player_seek_to(uint64_t target_ms);
 void video_player_set_volume(unsigned int volume); // 0 a 100
+void video_player_set_loop(int loop_enabled);
+void video_player_set_video_id(const char *video_id);
+void video_player_restart_from_buffer(void);
 
 /**
  * Informacion de estado
@@ -58,6 +62,7 @@ uint64_t video_player_get_current_time(void); // En milisegundos
 uint64_t video_player_get_duration(void);     // En milisegundos
 uint32_t video_player_get_buffered_bytes(void);
 int video_player_has_frame(void);
+int video_player_is_rebuffering(void);
 
 /**
  * Bucle de procesamiento por frame (debe llamarse en home_update())
@@ -72,6 +77,7 @@ void video_player_update(void);
  * @param height Alto destino
  */
 void video_player_draw(int x, int y, int width, int height);
+void video_player_draw_rotated(int clockwise);
 
 #ifdef __cplusplus
 }

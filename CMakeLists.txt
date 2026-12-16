@@ -13,13 +13,16 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroo
 
 set(VITA_APP_NAME "VitaTube")
 set(VITA_TITLEID "VTTB00001")
-set(VITA_VERSION "01.00")
+set(VITA_VERSION "02.20")
 
 add_executable(${PROJECT_NAME}
     src/main.c
     src/log.c
     src/app.c
     src/audio.c
+    src/auth/auth.c
+    src/innertube/innertube.c
+    src/vps/vps.c
     src/ui/home.c
     src/network/http.c
     src/network/cJSON.c
@@ -29,8 +32,16 @@ add_executable(${PROJECT_NAME}
     src/player/video_player.c
 )
 
+target_compile_options(${PROJECT_NAME} PRIVATE
+    -O2
+    -fzero-init-padding-bits=all
+)
+
 target_include_directories(${PROJECT_NAME} PRIVATE
     src
+    src/auth
+    src/innertube
+    src/vps
     src/ui
     src/network
     src/youtube
@@ -56,6 +67,10 @@ target_link_libraries(${PROJECT_NAME}
     fribidi
     freetype
     archive
+    curl
+    jansson
+    ssl
+    crypto
     bz2
     zstd
     png16
@@ -76,8 +91,10 @@ target_link_libraries(${PROJECT_NAME}
     SceIofilemgr_stub
     debugnet
     SceNet_stub
+    SceNetCtl_stub
     SceHttp_stub
     SceSsl_stub
+    SceRtc_stub
     SceLibKernel_stub
     SceProcessmgr_stub
     jpeg
@@ -96,4 +113,11 @@ vita_create_vpk(${PROJECT_NAME}.vpk
     FILE assets/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
     FILE assets/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
     FILE assets/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+    FILE assets/buttons/circulo.png assets/buttons/circulo.png
+    FILE assets/buttons/cuadrado.png assets/buttons/cuadrado.png
+    FILE assets/buttons/direccionales.png assets/buttons/direccionales.png
+    FILE assets/buttons/equis.png assets/buttons/equis.png
+    FILE assets/buttons/select.png assets/buttons/select.png
+    FILE assets/buttons/start.png assets/buttons/start.png
+    FILE assets/buttons/triangulo.png assets/buttons/triangulo.png
 )
