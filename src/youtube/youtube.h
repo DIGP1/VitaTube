@@ -22,6 +22,51 @@ typedef struct YoutubeComment {
     char likes[24];
 } YoutubeComment;
 
+typedef struct YoutubeChannelBrief {
+    char channel_id[48];
+    char name[96];
+    char handle[64];
+    char subscribers[64];
+    char avatar_url[512];
+} YoutubeChannelBrief;
+
+typedef struct YoutubeChannelPost {
+    char id[48];
+    char text[384];
+    char published[48];
+    char likes[24];
+    char comments[24];
+    char image_url[512];
+    int image_count;
+} YoutubeChannelPost;
+
+#define CHANNEL_MAX_LIVE   4
+#define CHANNEL_MAX_VIDEOS 30
+#define CHANNEL_MAX_POSTS  12
+#define CHANNEL_MAX_SHORTS 15
+
+typedef struct YoutubeChannelPage {
+    char channel_id[48];
+    char name[96];
+    char handle[64];
+    char subscribers[64];
+    char description[512];
+    char avatar_url[512];
+    char banner_url[512];
+
+    YoutubeVideo live_videos[CHANNEL_MAX_LIVE];
+    unsigned int live_count;
+
+    YoutubeVideo videos[CHANNEL_MAX_VIDEOS];
+    unsigned int video_count;
+
+    YoutubeChannelPost posts[CHANNEL_MAX_POSTS];
+    unsigned int post_count;
+
+    YoutubeVideo shorts[CHANNEL_MAX_SHORTS];
+    unsigned int shorts_count;
+} YoutubeChannelPage;
+
 int youtube_init(void);
 void youtube_shutdown(void);
 
@@ -55,6 +100,9 @@ int youtube_get_comments(const char *video_id,
                          char *out_channel, unsigned int channel_sz,
                          char *out_avatar_url, unsigned int avatar_sz,
                          YoutubeComment *out_comments, unsigned int max_comments);
+void youtube_get_last_video_channel(YoutubeChannelBrief *out);
+int youtube_get_channel_page(const char *channel_id, const char *channel_name,
+                             YoutubeChannelPage *out_page);
 void youtube_mark_video_watched(const char *video_id);
 int youtube_is_video_watched(const char *video_id);
 void youtube_report_watch(const char *video_id);

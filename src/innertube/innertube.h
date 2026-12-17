@@ -122,6 +122,21 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
                                        unsigned int capacity,
                                        unsigned int *out_count);
 
+/* Devuelve la informacion breve del canal del ultimo /next (ID, nombre, @handle, suscriptores, avatar). */
+void innertube_get_last_video_channel(YoutubeChannelBrief *out);
+
+/*
+ * Carga la pagina completa de un canal de YouTube desde InnerTube:
+ * cabecera (banner, avatar, nombre, @handle, suscriptores, descripcion),
+ * directos activos, videos normales, publicaciones (comunidad) y Shorts.
+ */
+InnerTubeStatus innertube_fetch_channel(AuthSession *session,
+                                        const char *channel_id,
+                                        const char *channel_name,
+                                        const char *hl,
+                                        const char *gl,
+                                        YoutubeChannelPage *out_page);
+
 /*
  * Marca un video o Short como visto localmente (persistido en ux0:data/vitatube/watched_ids.txt)
  * para que no vuelva a aparecer repetido en el feed de Shorts ni en Inicio.

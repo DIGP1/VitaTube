@@ -2066,14 +2066,47 @@ static void extract_runs_concat(json_t *node, char *out, size_t out_sz)
     }
 }
 
-static void normalize_avatar_url(const char *raw_url, char *out, size_t out_sz)
+static YoutubeChannelBrief s_last_video_channel;
+
+static void normalize_yt3_jpeg_url(const char *raw_url, char *out, size_t out_sz, int upgrade_avatar_176)
 {
     if (!raw_url || !raw_url[0] || !out || out_sz == 0) return;
+    char tmp[512];
     if (strncmp(raw_url, "//", 2) == 0) {
-        snprintf(out, out_sz, "https:%s", raw_url);
+        snprintf(tmp, sizeof(tmp), "https:%s", raw_url);
     } else {
-        snprintf(out, out_sz, "%s", raw_url);
+        snprintf(tmp, sizeof(tmp), "%s", raw_url);
     }
+    /* Reemplazar -rw (WebP) por -rj (JPEG) para decodificacion nativa en PS Vita */
+    char *rw = strstr(tmp, "-rw");
+    while (rw) {
+        rw[2] = 'j';
+        rw = strstr(rw + 3, "-rw");
+    }
+    /* Subir avatar pequeno (=s48- / =s68- / =s88-) a =s176- para el popup y cabecera de canal */
+    if (upgrade_avatar_176) {
+        const char *small_tags[] = { "=s48-", "=s68-", "=s88-" };
+        for (int i = 0; i < 3; i++) {
+            char *pos = strstr(tmp, small_tags[i]);
+            if (pos) {
+                size_t prefix_len = (size_t)(pos - tmp);
+                snprintf(out, out_sz, "%.*s=s176-%s", (int)prefix_len, tmp, pos + 5);
+                return;
+            }
+        }
+    }
+    snprintf(out, out_sz, "%s", tmp);
+}
+
+static void normalize_avatar_url(const char *raw_url, char *out, size_t out_sz)
+{
+    normalize_yt3_jpeg_url(raw_url, out, out_sz, 0);
+}
+
+void innertube_get_last_video_channel(YoutubeChannelBrief *out)
+{
+    if (!out) return;
+    *out = s_last_video_channel;
 }
 
 static void find_continuation_token_recursive(json_t *node, int depth, char *out_tok, size_t tok_sz)
@@ -2133,32 +2166,86 @@ static void walk_next_metadata(json_t *node, int depth,
         json_t *vor = json_object_get(node, "videoOwnerRenderer");
         if (!json_is_object(vor)) vor = json_object_get(node, "slimOwnerRenderer");
         if (json_is_object(vor)) {
-            if (out_channel && out_channel[0] == '\0') {
-                const char *ch = extract_text_obj(json_object_get(vor, "title"));
-                if (ch && ch[0]) {
+            const char *ch = extract_text_obj(json_object_get(vor, "title"));
+            if (ch && ch[0]) {
+                if (out_channel && out_channel[0] == '\0') {
                     snprintf(out_channel, channel_sz, "%s", ch);
                 }
+                if (s_last_video_channel.name[0] == '\0') {
+                    snprintf(s_last_video_channel.name, sizeof(s_last_video_channel.name), "%s", ch);
+                }
             }
-            if (out_avatar_url && out_avatar_url[0] == '\0') {
-                const char *av = extract_thumbnail_url(json_object_get(vor, "thumbnail"));
-                if (av && av[0]) {
+            const char *subs = extract_text_obj(json_object_get(vor, "subscriberCountText"));
+            if (subs && subs[0] && s_last_video_channel.subscribers[0] == '\0') {
+                snprintf(s_last_video_channel.subscribers, sizeof(s_last_video_channel.subscribers), "%s", subs);
+            }
+            json_t *nav = json_object_get(vor, "navigationEndpoint");
+            if (!json_is_object(nav)) {
+                json_t *title_obj = json_object_get(vor, "title");
+                json_t *runs = json_is_object(title_obj) ? json_object_get(title_obj, "runs") : NULL;
+                json_t *r0 = json_is_array(runs) ? json_array_get(runs, 0) : NULL;
+                nav = json_is_object(r0) ? json_object_get(r0, "navigationEndpoint") : NULL;
+            }
+            json_t *bep = json_is_object(nav) ? json_object_get(nav, "browseEndpoint") : NULL;
+            if (json_is_object(bep)) {
+                const char *bid = json_string_value(json_object_get(bep, "browseId"));
+                if (bid && strncmp(bid, "UC", 2) == 0 && s_last_video_channel.channel_id[0] == '\0') {
+                    snprintf(s_last_video_channel.channel_id, sizeof(s_last_video_channel.channel_id), "%s", bid);
+                }
+                const char *cbu = json_string_value(json_object_get(bep, "canonicalBaseUrl"));
+                if (cbu && cbu[0] && s_last_video_channel.handle[0] == '\0') {
+                    const char *h = (cbu[0] == '/') ? (cbu + 1) : cbu;
+                    if (h[0] == '@') {
+                        snprintf(s_last_video_channel.handle, sizeof(s_last_video_channel.handle), "%s", h);
+                    }
+                }
+            }
+            const char *av = extract_thumbnail_url(json_object_get(vor, "thumbnail"));
+            if (av && av[0]) {
+                if (out_avatar_url && out_avatar_url[0] == '\0') {
                     normalize_avatar_url(av, out_avatar_url, avatar_sz);
+                }
+                if (s_last_video_channel.avatar_url[0] == '\0') {
+                    normalize_yt3_jpeg_url(av, s_last_video_channel.avatar_url,
+                                           sizeof(s_last_video_channel.avatar_url), 1);
                 }
             }
         }
 
         json_t *rphr = json_object_get(node, "reelPlayerHeaderRenderer");
         if (json_is_object(rphr)) {
-            if (out_channel && out_channel[0] == '\0') {
-                const char *ch = extract_text_obj(json_object_get(rphr, "channelTitleText"));
-                if (ch && ch[0]) {
+            const char *ch = extract_text_obj(json_object_get(rphr, "channelTitleText"));
+            if (ch && ch[0]) {
+                if (out_channel && out_channel[0] == '\0') {
                     snprintf(out_channel, channel_sz, "%s", ch);
                 }
+                if (s_last_video_channel.name[0] == '\0') {
+                    snprintf(s_last_video_channel.name, sizeof(s_last_video_channel.name), "%s", ch);
+                }
             }
-            if (out_avatar_url && out_avatar_url[0] == '\0') {
-                const char *av = extract_thumbnail_url(json_object_get(rphr, "channelThumbnail"));
-                if (av && av[0]) {
+            json_t *nav = json_object_get(rphr, "channelNavigationEndpoint");
+            json_t *bep = json_is_object(nav) ? json_object_get(nav, "browseEndpoint") : NULL;
+            if (json_is_object(bep)) {
+                const char *bid = json_string_value(json_object_get(bep, "browseId"));
+                if (bid && strncmp(bid, "UC", 2) == 0 && s_last_video_channel.channel_id[0] == '\0') {
+                    snprintf(s_last_video_channel.channel_id, sizeof(s_last_video_channel.channel_id), "%s", bid);
+                }
+                const char *cbu = json_string_value(json_object_get(bep, "canonicalBaseUrl"));
+                if (cbu && cbu[0] && s_last_video_channel.handle[0] == '\0') {
+                    const char *h = (cbu[0] == '/') ? (cbu + 1) : cbu;
+                    if (h[0] == '@') {
+                        snprintf(s_last_video_channel.handle, sizeof(s_last_video_channel.handle), "%s", h);
+                    }
+                }
+            }
+            const char *av = extract_thumbnail_url(json_object_get(rphr, "channelThumbnail"));
+            if (av && av[0]) {
+                if (out_avatar_url && out_avatar_url[0] == '\0') {
                     normalize_avatar_url(av, out_avatar_url, avatar_sz);
+                }
+                if (s_last_video_channel.avatar_url[0] == '\0') {
+                    normalize_yt3_jpeg_url(av, s_last_video_channel.avatar_url,
+                                           sizeof(s_last_video_channel.avatar_url), 1);
                 }
             }
         }
@@ -2279,6 +2366,7 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
     *out_count = 0;
     if (out_channel && channel_sz > 0) out_channel[0] = '\0';
     if (out_avatar_url && avatar_sz > 0) out_avatar_url[0] = '\0';
+    memset(&s_last_video_channel, 0, sizeof(s_last_video_channel));
 
     const char *safe_gl = sanitize_innertube_gl(gl);
 
@@ -2361,12 +2449,550 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
         }
     }
 
-    vt_log(VT_LOG_INFO, "[InnerTube] /next video=%s canal='%s' avatar=%s comments=%u",
+    vt_log(VT_LOG_INFO, "[InnerTube] /next video=%s canal='%s' id=%s handle=%s subs='%s' avatar=%s comments=%u",
            video_id,
            (out_channel && out_channel[0]) ? out_channel : "",
+           s_last_video_channel.channel_id,
+           s_last_video_channel.handle,
+           s_last_video_channel.subscribers,
            (out_avatar_url && out_avatar_url[0]) ? "si" : "no",
            *out_count);
     return IT_OK;
+}
+
+/* =========================================================================
+ * Pagina de Canal de YouTube (Header, En Vivo, Videos, Publicaciones, Shorts)
+ * ========================================================================= */
+
+typedef struct ChannelTabParams {
+    char videos[160];
+    char shorts[160];
+    char posts[160];
+    char live[160];
+} ChannelTabParams;
+
+static void pick_best_source_url(json_t *arr, int max_preferred_w, char *out, size_t out_sz, int upgrade_avatar)
+{
+    if (!json_is_array(arr) || !out || out_sz == 0) return;
+    const char *best_url = NULL;
+    int best_w = -1;
+    const char *fallback_url = NULL;
+
+    size_t i;
+    json_t *item;
+    json_array_foreach(arr, i, item) {
+        if (!json_is_object(item)) continue;
+        const char *u = json_string_value(json_object_get(item, "url"));
+        if (!u || !u[0]) continue;
+        int w = (int)json_integer_value(json_object_get(item, "width"));
+        if (!fallback_url) fallback_url = u;
+        if (max_preferred_w > 0) {
+            if (w > 0 && w <= max_preferred_w && w > best_w) {
+                best_w = w;
+                best_url = u;
+            }
+        } else {
+            if (w >= best_w) {
+                best_w = w;
+                best_url = u;
+            }
+        }
+    }
+    if (!best_url) best_url = fallback_url;
+    if (best_url) {
+        normalize_yt3_jpeg_url(best_url, out, out_sz, upgrade_avatar);
+    }
+}
+
+static void find_channel_id_in_search(json_t *node, int depth, char *out_id, size_t id_sz,
+                                      char *out_handle, size_t handle_sz,
+                                      char *out_subs, size_t subs_sz,
+                                      char *out_avatar, size_t avatar_sz)
+{
+    if (!node || depth > 22 || !out_id || out_id[0] != '\0') return;
+    if (json_is_object(node)) {
+        json_t *cr = json_object_get(node, "channelRenderer");
+        if (json_is_object(cr)) {
+            const char *cid = json_string_value(json_object_get(cr, "channelId"));
+            if (cid && strncmp(cid, "UC", 2) == 0) {
+                snprintf(out_id, id_sz, "%s", cid);
+                const char *sub_txt = extract_text_obj(json_object_get(cr, "subscriberCountText"));
+                const char *vid_txt = extract_text_obj(json_object_get(cr, "videoCountText"));
+                if (sub_txt && sub_txt[0] == '@' && out_handle && out_handle[0] == '\0') {
+                    snprintf(out_handle, handle_sz, "%s", sub_txt);
+                    if (vid_txt && vid_txt[0] && out_subs && out_subs[0] == '\0') {
+                        snprintf(out_subs, subs_sz, "%s", vid_txt);
+                    }
+                } else if (sub_txt && sub_txt[0] && out_subs && out_subs[0] == '\0') {
+                    snprintf(out_subs, subs_sz, "%s", sub_txt);
+                }
+                if (out_avatar && out_avatar[0] == '\0') {
+                    json_t *th = json_object_get(cr, "thumbnail");
+                    if (json_is_object(th)) {
+                        pick_best_source_url(json_object_get(th, "thumbnails"), 240, out_avatar, avatar_sz, 1);
+                    }
+                }
+                return;
+            }
+        }
+        const char *k;
+        json_t *v;
+        json_object_foreach(node, k, v) {
+            if (out_id[0] != '\0') break;
+            if (strcmp(k, "responseContext") == 0 || strcmp(k, "trackingParams") == 0) continue;
+            find_channel_id_in_search(v, depth + 1, out_id, id_sz, out_handle, handle_sz,
+                                      out_subs, subs_sz, out_avatar, avatar_sz);
+        }
+    } else if (json_is_array(node)) {
+        size_t i;
+        json_t *v;
+        json_array_foreach(node, i, v) {
+            if (out_id[0] != '\0') break;
+            find_channel_id_in_search(v, depth + 1, out_id, id_sz, out_handle, handle_sz,
+                                      out_subs, subs_sz, out_avatar, avatar_sz);
+        }
+    }
+}
+
+static void extract_channel_header(json_t *node, int depth, YoutubeChannelPage *page, ChannelTabParams *tabs)
+{
+    if (!node || depth > 20 || !page) return;
+
+    if (json_is_object(node)) {
+        /* 1. Nuevo modelo pageHeaderViewModel */
+        json_t *phvm = json_object_get(node, "pageHeaderViewModel");
+        if (json_is_object(phvm)) {
+            if (page->name[0] == '\0') {
+                json_t *t = json_object_get(phvm, "title");
+                json_t *dtvm = json_is_object(t) ? json_object_get(t, "dynamicTextViewModel") : NULL;
+                json_t *txt = json_is_object(dtvm) ? json_object_get(dtvm, "text") : NULL;
+                const char *c = json_is_object(txt) ? json_string_value(json_object_get(txt, "content")) : NULL;
+                if (c && c[0]) snprintf(page->name, sizeof(page->name), "%s", c);
+            }
+            json_t *meta = json_object_get(phvm, "metadata");
+            json_t *cmvm = json_is_object(meta) ? json_object_get(meta, "contentMetadataViewModel") : NULL;
+            json_t *rows = json_is_object(cmvm) ? json_object_get(cmvm, "metadataRows") : NULL;
+            if (json_is_array(rows)) {
+                size_t ri;
+                json_t *row;
+                json_array_foreach(rows, ri, row) {
+                    json_t *parts = json_is_object(row) ? json_object_get(row, "metadataParts") : NULL;
+                    if (!json_is_array(parts)) continue;
+                    size_t pi;
+                    json_t *part;
+                    json_array_foreach(parts, pi, part) {
+                        json_t *pt = json_is_object(part) ? json_object_get(part, "text") : NULL;
+                        const char *pc = json_is_object(pt) ? json_string_value(json_object_get(pt, "content")) : NULL;
+                        if (!pc || !pc[0]) continue;
+                        if (pc[0] == '@' && page->handle[0] == '\0') {
+                            snprintf(page->handle, sizeof(page->handle), "%s", pc);
+                        } else if (page->subscribers[0] == '\0' &&
+                                   (strstr(pc, "suscriptor") || strstr(pc, "subscriber") || strstr(pc, "Suscriptor"))) {
+                            snprintf(page->subscribers, sizeof(page->subscribers), "%s", pc);
+                        }
+                    }
+                }
+            }
+            if (page->description[0] == '\0') {
+                json_t *desc = json_object_get(phvm, "description");
+                json_t *dpvm = json_is_object(desc) ? json_object_get(desc, "descriptionPreviewViewModel") : NULL;
+                json_t *dtxt = json_is_object(dpvm) ? json_object_get(dpvm, "description") : NULL;
+                const char *dc = json_is_object(dtxt) ? json_string_value(json_object_get(dtxt, "content")) : NULL;
+                if (dc && dc[0]) snprintf(page->description, sizeof(page->description), "%s", dc);
+            }
+            if (page->avatar_url[0] == '\0') {
+                json_t *img = json_object_get(phvm, "image");
+                json_t *davm = json_is_object(img) ? json_object_get(img, "decoratedAvatarViewModel") : NULL;
+                json_t *av = json_is_object(davm) ? json_object_get(davm, "avatar") : NULL;
+                json_t *avm = json_is_object(av) ? json_object_get(av, "avatarViewModel") : NULL;
+                json_t *aimg = json_is_object(avm) ? json_object_get(avm, "image") : NULL;
+                json_t *srcs = json_is_object(aimg) ? json_object_get(aimg, "sources") : NULL;
+                if (json_is_array(srcs)) {
+                    pick_best_source_url(srcs, 240, page->avatar_url, sizeof(page->avatar_url), 1);
+                }
+            }
+            if (page->banner_url[0] == '\0') {
+                json_t *ban = json_object_get(phvm, "banner");
+                json_t *ibvm = json_is_object(ban) ? json_object_get(ban, "imageBannerViewModel") : NULL;
+                json_t *bimg = json_is_object(ibvm) ? json_object_get(ibvm, "image") : NULL;
+                json_t *srcs = json_is_object(bimg) ? json_object_get(bimg, "sources") : NULL;
+                if (json_is_array(srcs)) {
+                    pick_best_source_url(srcs, 1280, page->banner_url, sizeof(page->banner_url), 0);
+                }
+            }
+        }
+
+        /* 2. Modelo clasico c4TabbedHeaderRenderer */
+        json_t *c4 = json_object_get(node, "c4TabbedHeaderRenderer");
+        if (json_is_object(c4)) {
+            const char *t = json_string_value(json_object_get(c4, "title"));
+            if (t && t[0] && page->name[0] == '\0') snprintf(page->name, sizeof(page->name), "%s", t);
+            const char *h = extract_text_obj(json_object_get(c4, "channelHandleText"));
+            if (h && h[0] && page->handle[0] == '\0') snprintf(page->handle, sizeof(page->handle), "%s", h);
+            const char *s = extract_text_obj(json_object_get(c4, "subscriberCountText"));
+            if (s && s[0] && page->subscribers[0] == '\0') snprintf(page->subscribers, sizeof(page->subscribers), "%s", s);
+            if (page->avatar_url[0] == '\0') {
+                json_t *av = json_object_get(c4, "avatar");
+                if (json_is_object(av)) {
+                    pick_best_source_url(json_object_get(av, "thumbnails"), 240, page->avatar_url, sizeof(page->avatar_url), 1);
+                }
+            }
+            if (page->banner_url[0] == '\0') {
+                json_t *ban = json_object_get(c4, "tvBanner");
+                if (!json_is_object(ban)) ban = json_object_get(c4, "banner");
+                if (!json_is_object(ban)) ban = json_object_get(c4, "mobileBanner");
+                if (json_is_object(ban)) {
+                    pick_best_source_url(json_object_get(ban, "thumbnails"), 1280, page->banner_url, sizeof(page->banner_url), 0);
+                }
+            }
+        }
+
+        /* 3. channelMetadataRenderer (siempre presente con descripcion y vanityChannelUrl) */
+        json_t *cmr = json_object_get(node, "channelMetadataRenderer");
+        if (json_is_object(cmr)) {
+            const char *t = json_string_value(json_object_get(cmr, "title"));
+            if (t && t[0] && page->name[0] == '\0') snprintf(page->name, sizeof(page->name), "%s", t);
+            const char *d = json_string_value(json_object_get(cmr, "description"));
+            if (d && d[0] && page->description[0] == '\0') snprintf(page->description, sizeof(page->description), "%s", d);
+            const char *eid = json_string_value(json_object_get(cmr, "externalId"));
+            if (eid && strncmp(eid, "UC", 2) == 0 && page->channel_id[0] == '\0') {
+                snprintf(page->channel_id, sizeof(page->channel_id), "%s", eid);
+            }
+            const char *vanity = json_string_value(json_object_get(cmr, "vanityChannelUrl"));
+            if (vanity && page->handle[0] == '\0') {
+                const char *at = strchr(vanity, '@');
+                if (at && at[1]) snprintf(page->handle, sizeof(page->handle), "%s", at);
+            }
+            if (page->avatar_url[0] == '\0') {
+                json_t *av = json_object_get(cmr, "avatar");
+                if (json_is_object(av)) {
+                    pick_best_source_url(json_object_get(av, "thumbnails"), 240, page->avatar_url, sizeof(page->avatar_url), 1);
+                }
+            }
+        }
+
+        /* 4. Pestanas del canal (Videos, Shorts, Publicaciones/Comunidad, En vivo) */
+        if (tabs) {
+            json_t *tr = json_object_get(node, "tabRenderer");
+            if (json_is_object(tr)) {
+                json_t *ep = json_object_get(tr, "endpoint");
+                json_t *bep = json_is_object(ep) ? json_object_get(ep, "browseEndpoint") : NULL;
+                const char *params = json_is_object(bep) ? json_string_value(json_object_get(bep, "params")) : NULL;
+                json_t *cm = json_is_object(ep) ? json_object_get(ep, "commandMetadata") : NULL;
+                json_t *wcm = json_is_object(cm) ? json_object_get(cm, "webCommandMetadata") : NULL;
+                const char *wurl = json_is_object(wcm) ? json_string_value(json_object_get(wcm, "url")) : NULL;
+                const char *ttitle = json_string_value(json_object_get(tr, "title"));
+
+                if (params && params[0]) {
+                    if ((wurl && strstr(wurl, "/videos")) ||
+                        (ttitle && (strcasecmp(ttitle, "Videos") == 0 || strcasecmp(ttitle, "Vídeos") == 0))) {
+                        if (tabs->videos[0] == '\0') snprintf(tabs->videos, sizeof(tabs->videos), "%s", params);
+                    } else if ((wurl && strstr(wurl, "/shorts")) ||
+                               (ttitle && strcasecmp(ttitle, "Shorts") == 0)) {
+                        if (tabs->shorts[0] == '\0') snprintf(tabs->shorts, sizeof(tabs->shorts), "%s", params);
+                    } else if ((wurl && (strstr(wurl, "/posts") || strstr(wurl, "/community"))) ||
+                               (ttitle && (strstr(ttitle, "Publicacion") || strstr(ttitle, "Comunidad") ||
+                                           strstr(ttitle, "Posts") || strstr(ttitle, "Community")))) {
+                        if (tabs->posts[0] == '\0') snprintf(tabs->posts, sizeof(tabs->posts), "%s", params);
+                    } else if ((wurl && strstr(wurl, "/streams")) ||
+                               (ttitle && (strstr(ttitle, "En vivo") || strstr(ttitle, "Directo") ||
+                                           strcasecmp(ttitle, "Live") == 0))) {
+                        if (tabs->live[0] == '\0') snprintf(tabs->live, sizeof(tabs->live), "%s", params);
+                    }
+                }
+            }
+        }
+
+        const char *k;
+        json_t *v;
+        json_object_foreach(node, k, v) {
+            if (strcmp(k, "responseContext") == 0 || strcmp(k, "trackingParams") == 0 ||
+                strcmp(k, "frameworkUpdates") == 0 || strcmp(k, "topbar") == 0) {
+                continue;
+            }
+            extract_channel_header(v, depth + 1, page, tabs);
+        }
+    } else if (json_is_array(node)) {
+        size_t i;
+        json_t *v;
+        json_array_foreach(node, i, v) {
+            extract_channel_header(v, depth + 1, page, tabs);
+        }
+    }
+}
+
+static void walk_channel_posts(json_t *node, int depth,
+                               YoutubeChannelPost *posts, unsigned int cap, unsigned int *count)
+{
+    if (!node || depth > 24 || !posts || !count || *count >= cap) return;
+
+    if (json_is_object(node)) {
+        json_t *bpr = json_object_get(node, "backstagePostRenderer");
+        if (json_is_object(bpr)) {
+            YoutubeChannelPost p;
+            memset(&p, 0, sizeof(p));
+
+            const char *pid = json_string_value(json_object_get(bpr, "postId"));
+            if (pid && pid[0]) {
+                for (unsigned int i = 0; i < *count; i++) {
+                    if (strcmp(posts[i].id, pid) == 0) return;
+                }
+                snprintf(p.id, sizeof(p.id), "%s", pid);
+            }
+
+            extract_runs_concat(json_object_get(bpr, "contentText"), p.text, sizeof(p.text));
+            const char *pub = extract_text_obj(json_object_get(bpr, "publishedTimeText"));
+            if (pub && pub[0]) snprintf(p.published, sizeof(p.published), "%s", pub);
+
+            const char *votes = extract_text_obj(json_object_get(bpr, "voteCount"));
+            snprintf(p.likes, sizeof(p.likes), "%s", (votes && votes[0]) ? votes : "0");
+
+            json_t *ab = json_object_get(bpr, "actionButtons");
+            json_t *cabr = json_is_object(ab) ? json_object_get(ab, "commentActionButtonsRenderer") : NULL;
+            json_t *rbtn = json_is_object(cabr) ? json_object_get(cabr, "replyButton") : NULL;
+            json_t *br = json_is_object(rbtn) ? json_object_get(rbtn, "buttonRenderer") : NULL;
+            const char *cmts = json_is_object(br) ? extract_text_obj(json_object_get(br, "text")) : NULL;
+            if (cmts && cmts[0]) snprintf(p.comments, sizeof(p.comments), "%s", cmts);
+
+            json_t *att = json_object_get(bpr, "backstageAttachment");
+            if (json_is_object(att)) {
+                json_t *bir = json_object_get(att, "backstageImageRenderer");
+                json_t *pmir = json_object_get(att, "postMultiImageRenderer");
+                json_t *vr = json_object_get(att, "videoRenderer");
+                if (json_is_object(bir)) {
+                    json_t *img = json_object_get(bir, "image");
+                    if (json_is_object(img)) {
+                        pick_best_source_url(json_object_get(img, "thumbnails"), 640,
+                                             p.image_url, sizeof(p.image_url), 0);
+                        p.image_count = 1;
+                    }
+                } else if (json_is_object(pmir)) {
+                    json_t *imgs = json_object_get(pmir, "images");
+                    if (json_is_array(imgs) && json_array_size(imgs) > 0) {
+                        p.image_count = (int)json_array_size(imgs);
+                        json_t *first = json_array_get(imgs, 0);
+                        json_t *fbir = json_is_object(first) ? json_object_get(first, "backstageImageRenderer") : NULL;
+                        json_t *fimg = json_is_object(fbir) ? json_object_get(fbir, "image") : NULL;
+                        if (json_is_object(fimg)) {
+                            pick_best_source_url(json_object_get(fimg, "thumbnails"), 640,
+                                                 p.image_url, sizeof(p.image_url), 0);
+                        }
+                    }
+                } else if (json_is_object(vr)) {
+                    json_t *th = json_object_get(vr, "thumbnail");
+                    if (json_is_object(th)) {
+                        pick_best_source_url(json_object_get(th, "thumbnails"), 480,
+                                             p.image_url, sizeof(p.image_url), 0);
+                        p.image_count = 1;
+                    }
+                }
+            }
+
+            if (p.text[0] != '\0' || p.image_url[0] != '\0') {
+                posts[*count] = p;
+                (*count)++;
+            }
+            return;
+        }
+
+        const char *k;
+        json_t *v;
+        json_object_foreach(node, k, v) {
+            if (*count >= cap) break;
+            if (strcmp(k, "responseContext") == 0 || strcmp(k, "trackingParams") == 0 ||
+                strcmp(k, "frameworkUpdates") == 0) {
+                continue;
+            }
+            walk_channel_posts(v, depth + 1, posts, cap, count);
+        }
+    } else if (json_is_array(node)) {
+        size_t i;
+        json_t *v;
+        json_array_foreach(node, i, v) {
+            if (*count >= cap) break;
+            walk_channel_posts(v, depth + 1, posts, cap, count);
+        }
+    }
+}
+
+static void merge_channel_videos(YoutubeChannelPage *page, const YoutubeVideo *batch,
+                                 unsigned int batch_count, int live_only)
+{
+    if (!page || !batch) return;
+    for (unsigned int i = 0; i < batch_count; i++) {
+        YoutubeVideo v = batch[i];
+        if (v.channel[0] == '\0' && page->name[0] != '\0') {
+            snprintf(v.channel, sizeof(v.channel), "%s", page->name);
+        }
+        if (v.is_live) {
+            if (page->live_count < CHANNEL_MAX_LIVE &&
+                !video_already_added(page->live_videos, page->live_count, v.id)) {
+                page->live_videos[page->live_count++] = v;
+            }
+        } else if (!live_only) {
+            if (page->video_count < CHANNEL_MAX_VIDEOS &&
+                !video_already_added(page->live_videos, page->live_count, v.id) &&
+                !video_already_added(page->videos, page->video_count, v.id)) {
+                page->videos[page->video_count++] = v;
+            }
+        }
+    }
+}
+
+InnerTubeStatus innertube_fetch_channel(AuthSession *session,
+                                        const char *channel_id,
+                                        const char *channel_name,
+                                        const char *hl,
+                                        const char *gl,
+                                        YoutubeChannelPage *out_page)
+{
+    if (!out_page) return IT_ERR_JSON;
+    memset(out_page, 0, sizeof(*out_page));
+
+    if (channel_id && strncmp(channel_id, "UC", 2) == 0) {
+        snprintf(out_page->channel_id, sizeof(out_page->channel_id), "%s", channel_id);
+    }
+    if (channel_name && channel_name[0]) {
+        snprintf(out_page->name, sizeof(out_page->name), "%s", channel_name);
+    }
+
+    /* 0. Si no tenemos channel_id (UC...), resolverlo buscando el canal por nombre */
+    if (out_page->channel_id[0] == '\0' && channel_name && channel_name[0]) {
+        void *sroot = NULL;
+        if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
+                                    NULL, channel_name, "EgIQAg==", &sroot) == IT_OK && sroot) {
+            find_channel_id_in_search((json_t *)sroot, 0,
+                                      out_page->channel_id, sizeof(out_page->channel_id),
+                                      out_page->handle, sizeof(out_page->handle),
+                                      out_page->subscribers, sizeof(out_page->subscribers),
+                                      out_page->avatar_url, sizeof(out_page->avatar_url));
+            json_decref((json_t *)sroot);
+        }
+        if (out_page->channel_id[0] == '\0') {
+            sroot = NULL;
+            if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
+                                        NULL, channel_name, NULL, &sroot) == IT_OK && sroot) {
+                find_channel_id_in_search((json_t *)sroot, 0,
+                                          out_page->channel_id, sizeof(out_page->channel_id),
+                                          out_page->handle, sizeof(out_page->handle),
+                                          out_page->subscribers, sizeof(out_page->subscribers),
+                                          out_page->avatar_url, sizeof(out_page->avatar_url));
+                json_decref((json_t *)sroot);
+            }
+        }
+    }
+
+    if (out_page->channel_id[0] == '\0') {
+        vt_log(VT_LOG_WARN, "[InnerTube] No se pudo resolver channel_id para '%s'",
+               channel_name ? channel_name : "");
+        return IT_ERR_NETWORK;
+    }
+
+    /* Desactivar filtros de historial/vistos para mostrar todo el catalogo del canal */
+    int prev_skip_w = s_skip_watched_videos;
+    int prev_skip_h = s_skip_home_seen;
+    int prev_rec_h = s_record_home_seen;
+    s_skip_watched_videos = 0;
+    s_skip_home_seen = 0;
+    s_record_home_seen = 0;
+
+    ChannelTabParams tabs;
+    memset(&tabs, 0, sizeof(tabs));
+
+    YoutubeVideo *tmp_batch = (YoutubeVideo *)calloc(CHANNEL_MAX_VIDEOS, sizeof(YoutubeVideo));
+    if (!tmp_batch) {
+        s_skip_watched_videos = prev_skip_w;
+        s_skip_home_seen = prev_skip_h;
+        s_record_home_seen = prev_rec_h;
+        return IT_ERR_NO_MEM;
+    }
+
+    /* 1. Pagina principal del canal: cabecera, banner, directos activos, videos, posts y tabs */
+    void *raw_root = NULL;
+    InnerTubeStatus st = innertube_post_endpoint("browse", session, IT_CLIENT_WEB, hl, gl,
+                                                 out_page->channel_id, NULL, NULL, &raw_root);
+    if (st == IT_OK && raw_root) {
+        json_t *root = (json_t *)raw_root;
+        extract_channel_header(root, 0, out_page, &tabs);
+
+        unsigned int cnt = 0;
+        walk_innertube_json(root, 0, 0, tmp_batch, CHANNEL_MAX_VIDEOS, &cnt);
+        merge_channel_videos(out_page, tmp_batch, cnt, 0);
+
+        walk_innertube_json(root, 0, 1, out_page->shorts, CHANNEL_MAX_SHORTS, &out_page->shorts_count);
+        walk_channel_posts(root, 0, out_page->posts, CHANNEL_MAX_POSTS, &out_page->post_count);
+        json_decref(root);
+    }
+
+    /* 2. Pestana de Videos del canal (para traer la lista completa de videos normales) */
+    if (tabs.videos[0] != '\0' && out_page->video_count < 18) {
+        raw_root = NULL;
+        if (innertube_post_endpoint("browse", session, IT_CLIENT_WEB, hl, gl,
+                                    out_page->channel_id, NULL, tabs.videos, &raw_root) == IT_OK && raw_root) {
+            json_t *root = (json_t *)raw_root;
+            unsigned int cnt = 0;
+            walk_innertube_json(root, 0, 0, tmp_batch, CHANNEL_MAX_VIDEOS, &cnt);
+            merge_channel_videos(out_page, tmp_batch, cnt, 0);
+            json_decref(root);
+        }
+    }
+
+    /* 3. Pestana de Publicaciones / Comunidad (solo si el canal tiene esa pestana) */
+    if (tabs.posts[0] != '\0' && out_page->post_count < 4) {
+        raw_root = NULL;
+        if (innertube_post_endpoint("browse", session, IT_CLIENT_WEB, hl, gl,
+                                    out_page->channel_id, NULL, tabs.posts, &raw_root) == IT_OK && raw_root) {
+            json_t *root = (json_t *)raw_root;
+            walk_channel_posts(root, 0, out_page->posts, CHANNEL_MAX_POSTS, &out_page->post_count);
+            json_decref(root);
+        }
+    }
+
+    /* 4. Pestana de Shorts del canal (si no vinieron suficientes en el inicio del canal) */
+    if (tabs.shorts[0] != '\0' && out_page->shorts_count < 6) {
+        raw_root = NULL;
+        if (innertube_post_endpoint("browse", session, IT_CLIENT_WEB, hl, gl,
+                                    out_page->channel_id, NULL, tabs.shorts, &raw_root) == IT_OK && raw_root) {
+            json_t *root = (json_t *)raw_root;
+            walk_innertube_json(root, 0, 1, out_page->shorts, CHANNEL_MAX_SHORTS, &out_page->shorts_count);
+            json_decref(root);
+        }
+    }
+
+    /* 5. Pestana de En Vivo (solo para detectar transmision activa si no salio en la portada) */
+    if (tabs.live[0] != '\0' && out_page->live_count == 0) {
+        raw_root = NULL;
+        if (innertube_post_endpoint("browse", session, IT_CLIENT_WEB, hl, gl,
+                                    out_page->channel_id, NULL, tabs.live, &raw_root) == IT_OK && raw_root) {
+            json_t *root = (json_t *)raw_root;
+            unsigned int cnt = 0;
+            walk_innertube_json(root, 0, 0, tmp_batch, CHANNEL_MAX_VIDEOS, &cnt);
+            merge_channel_videos(out_page, tmp_batch, cnt, 1);
+            json_decref(root);
+        }
+    }
+
+    free(tmp_batch);
+
+    /* Rellenar nombre de canal en los Shorts si venia vacio */
+    for (unsigned int i = 0; i < out_page->shorts_count; i++) {
+        if (out_page->shorts[i].channel[0] == '\0' && out_page->name[0] != '\0') {
+            snprintf(out_page->shorts[i].channel, sizeof(out_page->shorts[i].channel), "%s", out_page->name);
+        }
+    }
+
+    s_skip_watched_videos = prev_skip_w;
+    s_skip_home_seen = prev_skip_h;
+    s_record_home_seen = prev_rec_h;
+
+    vt_log(VT_LOG_INFO,
+           "[InnerTube] Canal '%s' (%s) handle=%s subs='%s' live=%u videos=%u posts=%u shorts=%u banner=%s avatar=%s",
+           out_page->name, out_page->channel_id, out_page->handle, out_page->subscribers,
+           out_page->live_count, out_page->video_count, out_page->post_count, out_page->shorts_count,
+           out_page->banner_url[0] ? "si" : "no", out_page->avatar_url[0] ? "si" : "no");
+
+    return (out_page->name[0] != '\0' || out_page->video_count > 0 || out_page->live_count > 0)
+           ? IT_OK : st;
 }
 
 static long execute_authenticated_tracking_get_once(const char *url, const AuthSession *session)
