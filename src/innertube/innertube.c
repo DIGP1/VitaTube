@@ -473,8 +473,83 @@ static unsigned int s_personal_channel_count = 0;
 static unsigned int s_personal_channel_cursor = 0;
 static int s_harvest_personal_channels = 0;
 
-static char s_tv_home_cont_token[1024] = {0};
+#define HOME_CONT_TOKEN_SIZE 4096
+#define MAX_HOME_SEEN_IDS 256
+#define MAX_USED_CONT_HASHES 32
+
+static char s_tv_home_cont_token[HOME_CONT_TOKEN_SIZE] = {0};
 static char s_reel_seq_continuation[2048] = {0};
+
+static char s_home_seen_ids[MAX_HOME_SEEN_IDS][16];
+static unsigned int s_home_seen_count = 0;
+static unsigned int s_home_seen_write_idx = 0;
+static int s_skip_home_seen = 0;
+static int s_record_home_seen = 0;
+
+static uint64_t s_used_cont_hashes[MAX_USED_CONT_HASHES];
+static unsigned int s_used_cont_count = 0;
+static unsigned int s_used_cont_write_idx = 0;
+static unsigned int s_home_reloads_done = 0;
+
+static uint64_t cont_token_hash(const char *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    if (!s) return h;
+    while (*s) {
+        h ^= (unsigned char)(*s++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int is_cont_token_used(const char *tk)
+{
+    if (!tk || !tk[0]) return 1;
+    uint64_t h = cont_token_hash(tk);
+    for (unsigned int i = 0; i < s_used_cont_count; i++) {
+        if (s_used_cont_hashes[i] == h) return 1;
+    }
+    return 0;
+}
+
+static void mark_cont_token_used(const char *tk)
+{
+    if (!tk || !tk[0]) return;
+    uint64_t h = cont_token_hash(tk);
+    for (unsigned int i = 0; i < s_used_cont_count; i++) {
+        if (s_used_cont_hashes[i] == h) return;
+    }
+    s_used_cont_hashes[s_used_cont_write_idx] = h;
+    s_used_cont_write_idx = (s_used_cont_write_idx + 1) % MAX_USED_CONT_HASHES;
+    if (s_used_cont_count < MAX_USED_CONT_HASHES) s_used_cont_count++;
+}
+
+static void home_seen_reset(void)
+{
+    s_home_seen_count = 0;
+    s_home_seen_write_idx = 0;
+    s_used_cont_count = 0;
+    s_used_cont_write_idx = 0;
+    s_home_reloads_done = 0;
+}
+
+static int home_seen_contains(const char *video_id)
+{
+    if (!video_id || !video_id[0]) return 0;
+    for (unsigned int i = 0; i < s_home_seen_count; i++) {
+        if (strcmp(s_home_seen_ids[i], video_id) == 0) return 1;
+    }
+    return 0;
+}
+
+static void home_seen_record(const char *video_id)
+{
+    if (!video_id || !video_id[0]) return;
+    if (home_seen_contains(video_id)) return;
+    snprintf(s_home_seen_ids[s_home_seen_write_idx], sizeof(s_home_seen_ids[0]), "%s", video_id);
+    s_home_seen_write_idx = (s_home_seen_write_idx + 1) % MAX_HOME_SEEN_IDS;
+    if (s_home_seen_count < MAX_HOME_SEEN_IDS) s_home_seen_count++;
+}
 
 void innertube_reset_shorts_feed(void)
 {
@@ -484,6 +559,7 @@ void innertube_reset_shorts_feed(void)
     s_personal_channel_cursor = 0;
     s_tv_home_cont_token[0] = '\0';
     s_reel_seq_continuation[0] = '\0';
+    home_seen_reset();
 }
 
 static void load_watched_ids_once(void)
@@ -604,16 +680,28 @@ static void record_personal_channel(const char *channel)
     }
 }
 
-static void extract_browse_continuation(json_t *node, int depth, const char *prev_token,
-                                        char *out_token, size_t token_sz)
+static void extract_browse_continuation_walk(json_t *node, int depth, int vertical_only,
+                                             const char *prev_token, char *out_token, size_t token_sz)
 {
     if (!node || depth > 22 || !out_token || out_token[0] != '\0') return;
     if (json_is_object(node)) {
+        const char *cand = NULL;
         json_t *ncd = json_object_get(node, "nextContinuationData");
         if (json_is_object(ncd)) {
-            const char *tk = json_string_value(json_object_get(ncd, "continuation"));
-            if (tk && strlen(tk) > 16 && (!prev_token || strcmp(tk, prev_token) != 0)) {
-                snprintf(out_token, token_sz, "%s", tk);
+            cand = json_string_value(json_object_get(ncd, "continuation"));
+        }
+        if (!cand) {
+            json_t *cc = json_object_get(node, "continuationCommand");
+            if (json_is_object(cc)) {
+                cand = json_string_value(json_object_get(cc, "token"));
+            }
+        }
+        if (cand) {
+            size_t len = strlen(cand);
+            if (len > 16 && len < token_sz &&
+                (!prev_token || strcmp(cand, prev_token) != 0) &&
+                !is_cont_token_used(cand)) {
+                snprintf(out_token, token_sz, "%s", cand);
                 return;
             }
         }
@@ -621,15 +709,37 @@ static void extract_browse_continuation(json_t *node, int depth, const char *pre
         json_t *v;
         json_object_foreach(node, k, v) {
             if (out_token[0] != '\0') break;
-            extract_browse_continuation(v, depth + 1, prev_token, out_token, token_sz);
+            if (strcmp(k, "responseContext") == 0 || strcmp(k, "trackingParams") == 0 ||
+                strcmp(k, "frameworkUpdates") == 0) {
+                continue;
+            }
+            if (vertical_only &&
+                (strcmp(k, "horizontalListRenderer") == 0 ||
+                 strcmp(k, "horizontalListContinuation") == 0)) {
+                continue;
+            }
+            extract_browse_continuation_walk(v, depth + 1, vertical_only, prev_token, out_token, token_sz);
         }
     } else if (json_is_array(node)) {
         size_t i;
         json_t *v;
         json_array_foreach(node, i, v) {
             if (out_token[0] != '\0') break;
-            extract_browse_continuation(v, depth + 1, prev_token, out_token, token_sz);
+            extract_browse_continuation_walk(v, depth + 1, vertical_only, prev_token, out_token, token_sz);
         }
+    }
+}
+
+static void extract_browse_continuation(json_t *node, int depth, const char *prev_token,
+                                        char *out_token, size_t token_sz)
+{
+    if (!node || !out_token || token_sz < 32) return;
+    out_token[0] = '\0';
+    /* 1. Priorizar continuacion vertical de sectionList/grid (evita continuaciones horizontales de una sola fila) */
+    extract_browse_continuation_walk(node, depth, 1, prev_token, out_token, token_sz);
+    /* 2. Respaldo general si la respuesta solo contiene continuaciones horizontales */
+    if (out_token[0] == '\0') {
+        extract_browse_continuation_walk(node, depth, 0, prev_token, out_token, token_sz);
     }
 }
 
@@ -647,6 +757,12 @@ static void append_video_item(YoutubeVideo *videos, unsigned int capacity, unsig
     }
     if (s_skip_watched_videos && innertube_is_video_watched(video_id)) {
         return;
+    }
+    if (s_skip_home_seen && home_seen_contains(video_id)) {
+        return;
+    }
+    if (s_record_home_seen) {
+        home_seen_record(video_id);
     }
 
     YoutubeVideo *v = &videos[*count];
@@ -1448,46 +1564,77 @@ InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
                                           unsigned int capacity,
                                           unsigned int *out_count)
 {
+    static const char * const guest_topics[] = {
+        "tendencias videojuegos", "musica nueva 2026", "tecnologia resena",
+        "deportes resumen", "comedia entretenimiento", "ciencia curiosidades",
+        "cine trailers", "gameplay en vivo"
+    };
+
     if (!out_videos || capacity == 0 || !out_count) return IT_ERR_JSON;
     *out_count = 0;
     s_skip_watched_videos = 1;
+    s_skip_home_seen = 1;
+    s_record_home_seen = 1;
 
     if (session && session->logged_in) {
         s_harvest_personal_channels = 1;
 
-        /* 1. Seguir el token de continuacion real de FEwhat_to_watch en TVHTML5 (hasta 2 saltos si trae muchos Shorts) */
-        for (int hop = 0; hop < 2 && *out_count < 6 && s_tv_home_cont_token[0] != '\0'; hop++) {
-            char prev_tk[1024];
+        /* 1. Seguir el token de continuacion vertical real de FEwhat_to_watch (hasta 2 saltos si trae duplicados/Shorts) */
+        for (int hop = 0; hop < 2 && *out_count < 9 && s_tv_home_cont_token[0] != '\0'; hop++) {
+            char prev_tk[HOME_CONT_TOKEN_SIZE];
             snprintf(prev_tk, sizeof(prev_tk), "%s", s_tv_home_cont_token);
-            char cont_param[1040];
-            snprintf(cont_param, sizeof(cont_param), "CONT:%s", s_tv_home_cont_token);
+            mark_cont_token_used(prev_tk);
+
+            char cont_param[HOME_CONT_TOKEN_SIZE + 16];
+            snprintf(cont_param, sizeof(cont_param), "CONT:%s", prev_tk);
             s_tv_home_cont_token[0] = '\0';
 
+            unsigned int before = *out_count;
             void *raw_root = NULL;
             if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
                                         NULL, NULL, cont_param, &raw_root) == IT_OK && raw_root) {
                 json_t *root = (json_t *)raw_root;
                 walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                int prev_skip = s_skip_home_seen;
+                int prev_rec = s_record_home_seen;
+                s_skip_home_seen = 0;
+                s_record_home_seen = 0;
                 walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                s_skip_home_seen = prev_skip;
+                s_record_home_seen = prev_rec;
                 if (s_cached_home_shorts_count > 0) s_cached_home_shorts_auth = 1;
                 extract_browse_continuation(root, 0, prev_tk, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
                 json_decref(root);
+            } else {
+                break;
             }
+            if (*out_count == before && s_tv_home_cont_token[0] == '\0') break;
         }
 
-        /* 2. Si se agoto la continuacion de FEwhat_to_watch, recargar una pagina fresca o consultar canales personales */
-        if (*out_count < 3) {
+        /* 2. Si se agoto la continuacion, intentar como maximo 1 recarga fresca de FEwhat_to_watch
+         *    para no quedarse en bucle recibiendo los mismos videos ya mostrados */
+        if (*out_count < 6 && s_home_reloads_done < 1) {
+            s_home_reloads_done++;
             void *raw_root = NULL;
             if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
                                         INNERTUBE_BROWSE_HOME, NULL, NULL, &raw_root) == IT_OK && raw_root) {
                 json_t *root = (json_t *)raw_root;
                 walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                int prev_skip = s_skip_home_seen;
+                int prev_rec = s_record_home_seen;
+                s_skip_home_seen = 0;
+                s_record_home_seen = 0;
                 walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                s_skip_home_seen = prev_skip;
+                s_record_home_seen = prev_rec;
                 extract_browse_continuation(root, 0, NULL, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
                 json_decref(root);
             }
         }
-        if (*out_count < 3 && s_personal_channel_count > 0) {
+
+        /* 3. Cuando el feed inicial de TV ya se recorrio, expandir con videos nuevos de los canales
+         *    personalizados recolectados del propio feed del usuario (rapido y sin duplicados) */
+        for (int tries = 0; tries < 2 && *out_count < 6 && s_personal_channel_count > 0; tries++) {
             const char *ch_name = s_personal_channels[s_personal_channel_cursor % s_personal_channel_count];
             s_personal_channel_cursor = (s_personal_channel_cursor + 1) % s_personal_channel_count;
             void *ch_root = NULL;
@@ -1495,17 +1642,21 @@ InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
                                         NULL, ch_name, NULL, &ch_root) == IT_OK && ch_root) {
                 json_t *root = (json_t *)ch_root;
                 walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+                int prev_skip = s_skip_home_seen;
+                int prev_rec = s_record_home_seen;
+                s_skip_home_seen = 0;
+                s_record_home_seen = 0;
                 walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                s_skip_home_seen = prev_skip;
+                s_record_home_seen = prev_rec;
                 json_decref(root);
             }
         }
         s_harvest_personal_channels = 0;
-    } else {
-        static const char * const guest_topics[] = {
-            "tendencias videojuegos", "musica nueva 2026", "tecnologia resena",
-            "deportes resumen", "comedia entretenimiento", "ciencia curiosidades",
-            "cine trailers", "gameplay en vivo"
-        };
+    }
+
+    /* 4. Respaldo final para invitados o si los canales personales se agotaron */
+    if (*out_count < 6) {
         const char *q = guest_topics[s_guest_home_more_cursor % 8];
         s_guest_home_more_cursor++;
         void *search_root = NULL;
@@ -1513,13 +1664,21 @@ InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
                                     NULL, q, NULL, &search_root) == IT_OK && search_root) {
             json_t *sroot = (json_t *)search_root;
             walk_innertube_json(sroot, 0, 0, out_videos, capacity, out_count);
+            int prev_skip = s_skip_home_seen;
+            int prev_rec = s_record_home_seen;
+            s_skip_home_seen = 0;
+            s_record_home_seen = 0;
             walk_innertube_json(sroot, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+            s_skip_home_seen = prev_skip;
+            s_record_home_seen = prev_rec;
             json_decref(sroot);
         }
     }
 
     s_skip_watched_videos = 0;
-    vt_log(VT_LOG_INFO, "[InnerTube] Home scroll infinito: +%u videos (cont=%s, shorts_cache=%u)",
+    s_skip_home_seen = 0;
+    s_record_home_seen = 0;
+    vt_log(VT_LOG_INFO, "[InnerTube] Home scroll infinito: +%u videos nuevos (cont=%s, shorts_cache=%u)",
            *out_count, s_tv_home_cont_token[0] ? "si" : "no", s_cached_home_shorts_count);
     return (*out_count > 0) ? IT_OK : IT_ERR_NETWORK;
 }
@@ -1715,9 +1874,11 @@ InnerTubeStatus innertube_browse(AuthSession *session,
     }
 
     if (is_home_browse) {
+        home_seen_reset();
         s_cached_home_shorts_count = 0;
         s_cached_home_shorts_auth = (session && session->logged_in && client_type == IT_CLIENT_TV) ? 1 : 0;
         s_skip_watched_videos = 1;
+        s_record_home_seen = 1;
         if (session && session->logged_in && client_type == IT_CLIENT_TV) {
             s_harvest_personal_channels = 1;
         }
@@ -1732,7 +1893,9 @@ InnerTubeStatus innertube_browse(AuthSession *session,
         json_t *root = (json_t *)raw_root;
         walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
         if (is_home_browse) {
+            s_record_home_seen = 0;
             walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+            s_record_home_seen = 1;
             if (client_type == IT_CLIENT_TV) {
                 s_tv_home_cont_token[0] = '\0';
                 extract_browse_continuation(root, 0, NULL, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
@@ -1743,22 +1906,25 @@ InnerTubeStatus innertube_browse(AuthSession *session,
     }
 
     /*
-     * Si el cliente TV en Home devolvio pocos videos horizontales (< 6) porque la primera
+     * Si el cliente TV en Home devolvio pocos videos horizontales (< 12) porque la primera
      * estanteria eran Shorts, seguir el token de continuacion de TV (manteniendo la sesion OAuth)
      * antes de caer al cliente alternativo.
      */
     if (is_home_browse && client_type == IT_CLIENT_TV && *out_count < 12 && s_tv_home_cont_token[0] != '\0') {
-        char prev_tk[1024];
+        char prev_tk[HOME_CONT_TOKEN_SIZE];
         snprintf(prev_tk, sizeof(prev_tk), "%s", s_tv_home_cont_token);
-        char cont_param[1040];
-        snprintf(cont_param, sizeof(cont_param), "CONT:%s", s_tv_home_cont_token);
+        mark_cont_token_used(prev_tk);
+        char cont_param[HOME_CONT_TOKEN_SIZE + 16];
+        snprintf(cont_param, sizeof(cont_param), "CONT:%s", prev_tk);
         s_tv_home_cont_token[0] = '\0';
         raw_root = NULL;
         if (innertube_post_endpoint("browse", session, IT_CLIENT_TV, hl, gl,
                                     NULL, NULL, cont_param, &raw_root) == IT_OK && raw_root) {
             json_t *root = (json_t *)raw_root;
             walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+            s_record_home_seen = 0;
             walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+            s_record_home_seen = 1;
             extract_browse_continuation(root, 0, prev_tk, s_tv_home_cont_token, sizeof(s_tv_home_cont_token));
             json_decref(root);
         }
@@ -1772,13 +1938,17 @@ InnerTubeStatus innertube_browse(AuthSession *session,
             json_t *root = (json_t *)raw_root;
             walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
             if (is_home_browse && (!session || !session->logged_in)) {
+                s_record_home_seen = 0;
                 walk_innertube_json(root, 0, 1, s_cached_home_shorts, 24, &s_cached_home_shorts_count);
+                s_record_home_seen = 1;
             }
             json_decref(root);
         }
     }
 
     s_skip_watched_videos = 0;
+    s_skip_home_seen = 0;
+    s_record_home_seen = 0;
     s_harvest_personal_channels = 0;
     return (*out_count > 0) ? IT_OK : st;
 }
