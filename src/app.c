@@ -1,3 +1,4 @@
+#include <string.h>
 #include <vita2d.h>
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
@@ -47,9 +48,16 @@ void app_run(void)
     unsigned int previous_buttons = 0;
 
     while (running) {
+        memset(&pad, 0, sizeof(pad));
+        memset(&touch, 0, sizeof(touch));
+        memset(&touch_back, 0, sizeof(touch_back));
         sceCtrlPeekBufferPositive(0, &pad, 1);
-        sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
-        sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch_back, 1);
+        if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) <= 0) {
+            touch.reportNum = 0;
+        }
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch_back, 1) <= 0) {
+            touch_back.reportNum = 0;
+        }
         unsigned int pressed = pad.buttons & ~previous_buttons;
         previous_buttons = pad.buttons;
 

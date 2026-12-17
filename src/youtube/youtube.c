@@ -992,6 +992,20 @@ int youtube_get_comments(const char *video_id,
     return (int)count;
 }
 
+void youtube_get_last_video_channel(YoutubeChannelBrief *out)
+{
+    innertube_get_last_video_channel(out);
+}
+
+int youtube_get_channel_page(const char *channel_id, const char *channel_name,
+                             YoutubeChannelPage *out_page)
+{
+    if (!out_page) return -1;
+    InnerTubeStatus st = innertube_fetch_channel(&s_oauth_session, channel_id, channel_name,
+                                                 "es", region_code, out_page);
+    return (st == IT_OK) ? 0 : -1;
+}
+
 void youtube_mark_video_watched(const char *video_id)
 {
     innertube_mark_video_watched(video_id);
