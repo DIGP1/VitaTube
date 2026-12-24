@@ -1,5 +1,6 @@
 #include "innertube.h"
 #include "../log.h"
+#include "../i18n.h"
 
 #include <curl/curl.h>
 #include <jansson.h>
@@ -93,7 +94,7 @@ static char *build_innertube_request_json(InnerTubeClientType client_type,
         json_object_set_new(client, "clientVersion", json_string("2.20240725.01.00"));
     }
 
-    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
+    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
     const char *safe_gl = sanitize_innertube_gl(gl);
     json_object_set_new(client, "gl", json_string(safe_gl));
 
@@ -266,7 +267,7 @@ InnerTubeStatus innertube_post_endpoint(const char *endpoint,
         if (http_code == 400 && (!params || strncmp(params, "CONT:", 5) != 0) &&
             ((gl && strcmp(gl, "US") != 0) || (client_type == IT_CLIENT_WEB && session && session->logged_in))) {
             vt_log(VT_LOG_INFO, "[InnerTube] Reintentando /%s con gl=US...", endpoint);
-            char *retry_payload = build_innertube_request_json(client_type, "es", "US", browse_id, search_query, params);
+            char *retry_payload = build_innertube_request_json(client_type, i18n_get_hl(), "US", browse_id, search_query, params);
             if (retry_payload) {
                 const AuthSession *retry_session = (client_type == IT_CLIENT_TV) ? session : NULL;
                 st = execute_innertube_http_post(url, retry_payload, retry_session, client_type, &http_code, &raw_buf);
@@ -1413,7 +1414,7 @@ static int fetch_reel_watch_sequence_shorts(AuthSession *session,
         json_object_set_new(client, "clientName", json_string("TVHTML5"));
         json_object_set_new(client, "clientVersion", json_string("7.20240724.13.00"));
         json_object_set_new(client, "clientScreen", json_string("WATCH"));
-        json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
+        json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
         json_object_set_new(client, "gl", json_string(safe_gl));
         json_object_set_new(context, "client", client);
         json_t *user_obj = json_object();
@@ -2528,7 +2529,7 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
     json_t *cli = json_object();
     json_object_set_new(cli, "clientName", json_string("WEB"));
     json_object_set_new(cli, "clientVersion", json_string("2.20240725.01.00"));
-    json_object_set_new(cli, "hl", json_string((hl && hl[0]) ? hl : "es"));
+    json_object_set_new(cli, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
     json_object_set_new(cli, "gl", json_string(safe_gl));
     json_object_set_new(ctx, "client", cli);
     json_object_set_new(req, "context", ctx);
@@ -2571,7 +2572,7 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
         json_t *ccli = json_object();
         json_object_set_new(ccli, "clientName", json_string("WEB"));
         json_object_set_new(ccli, "clientVersion", json_string("2.20240725.01.00"));
-        json_object_set_new(ccli, "hl", json_string((hl && hl[0]) ? hl : "es"));
+        json_object_set_new(ccli, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
         json_object_set_new(ccli, "gl", json_string(safe_gl));
         json_object_set_new(cctx, "client", ccli);
         json_object_set_new(creq, "context", cctx);
@@ -3419,7 +3420,7 @@ static json_t *request_player_tracking_json(AuthSession *session,
         yt_client_ver = "7.20261214.16.00";
     }
 
-    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
+    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
     json_object_set_new(client, "gl", json_string(sanitize_innertube_gl(gl)));
     if (is_mobile_client) {
         ensure_visitor_data();
@@ -3594,7 +3595,7 @@ static json_t *request_reel_item_watch_json(AuthSession *session,
     json_object_set_new(client, "clientVersion", json_string("5.20260707"));
     json_object_set_new(client, "clientScreen", json_string("WATCH"));
     json_object_set_new(client, "userAgent", json_string("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"));
-    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : "es"));
+    json_object_set_new(client, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
     json_object_set_new(client, "gl", json_string(sanitize_innertube_gl(gl)));
     json_object_set_new(context, "client", client);
     json_t *user_obj = json_object();
@@ -3655,6 +3656,8 @@ static json_t *request_reel_item_watch_json(AuthSession *session,
     json_decref(root);
     return NULL;
 }
+
+static void extract_caption_tracks_from_player_json(json_t *root, const char *video_id);
 
 InnerTubeStatus innertube_watch_init(AuthSession *session,
                                      const char *video_id,
@@ -3795,6 +3798,7 @@ InnerTubeStatus innertube_watch_init(AuthSession *session,
            video_id, is_short, out_ws->is_live, used_mode, got_auth_tracking,
            play_status ? play_status : "?", play_reason ? play_reason : "",
            len_sec, has_core_params, out_ws->valid);
+    extract_caption_tracks_from_player_json(root, video_id);
     json_decref(root);
     return IT_OK;
 }
@@ -3904,6 +3908,596 @@ InnerTubeStatus innertube_report_watch(AuthSession *session,
         innertube_watch_ping(session, &ws, 0, sec, 1);
     }
     return IT_OK;
+}
+
+static YoutubeCaptionTrack s_caption_tracks[YOUTUBE_MAX_CAPTION_TRACKS];
+static volatile int s_caption_track_count = 0;
+static char s_caption_video_id[32] = "";
+
+void innertube_clear_caption_tracks(void)
+{
+    s_caption_track_count = 0;
+    s_caption_video_id[0] = '\0';
+}
+
+int innertube_get_caption_tracks(YoutubeCaptionTrack *out, int max_count)
+{
+    int cnt = s_caption_track_count;
+    if (cnt < 0) cnt = 0;
+    if (cnt > YOUTUBE_MAX_CAPTION_TRACKS) cnt = YOUTUBE_MAX_CAPTION_TRACKS;
+    if (out && max_count > 0) {
+        if (cnt > max_count) cnt = max_count;
+        for (int i = 0; i < cnt; i++) {
+            out[i] = s_caption_tracks[i];
+        }
+    }
+    return cnt;
+}
+
+static void extract_caption_name_text(json_t *name_obj, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!json_is_object(name_obj)) return;
+
+    const char *st = json_string_value(json_object_get(name_obj, "simpleText"));
+    if (st && st[0]) {
+        snprintf(out, out_sz, "%s", st);
+        return;
+    }
+    json_t *runs = json_object_get(name_obj, "runs");
+    if (json_is_array(runs)) {
+        size_t pos = 0;
+        size_t idx;
+        json_t *run;
+        json_array_foreach(runs, idx, run) {
+            const char *t = json_string_value(json_object_get(run, "text"));
+            if (!t) continue;
+            size_t tlen = strlen(t);
+            if (pos + tlen >= out_sz) tlen = out_sz - 1 - pos;
+            if (tlen > 0) {
+                memcpy(out + pos, t, tlen);
+                pos += tlen;
+                out[pos] = '\0';
+            }
+        }
+    }
+}
+
+static void extract_caption_tracks_from_player_json(json_t *root, const char *video_id)
+{
+    if (!root || !video_id || !video_id[0]) return;
+    /* Si ya tenemos pistas para este mismo video, no sobrescribir */
+    if (s_caption_track_count > 0 && strcmp(s_caption_video_id, video_id) == 0) {
+        return;
+    }
+
+    json_t *caps = json_object_get(root, "captions");
+    if (!json_is_object(caps)) return;
+    json_t *pctl = json_object_get(caps, "playerCaptionsTracklistRenderer");
+    if (!json_is_object(pctl)) return;
+    json_t *tracks = json_object_get(pctl, "captionTracks");
+    if (!json_is_array(tracks) || json_array_size(tracks) == 0) return;
+
+    YoutubeCaptionTrack found[YOUTUBE_MAX_CAPTION_TRACKS];
+    int found_cnt = 0;
+    const char *pref_hl = i18n_get_hl();
+    int has_pref_lang = 0;
+    int first_translatable_idx = -1;
+
+    size_t idx;
+    json_t *tr;
+    json_array_foreach(tracks, idx, tr) {
+        if (!json_is_object(tr)) continue;
+        const char *burl = json_string_value(json_object_get(tr, "baseUrl"));
+        if (!burl || (strncmp(burl, "https://", 8) != 0 && strncmp(burl, "http://", 7) != 0)) {
+            continue;
+        }
+        const char *lcode = json_string_value(json_object_get(tr, "languageCode"));
+        if (!lcode || !lcode[0]) lcode = "und";
+
+        const char *kind = json_string_value(json_object_get(tr, "kind"));
+        const char *vssid = json_string_value(json_object_get(tr, "vssId"));
+        int is_auto = ((kind && strcmp(kind, "asr") == 0) ||
+                       (vssid && strncmp(vssid, "a.", 2) == 0)) ? 1 : 0;
+        int is_trans = json_is_true(json_object_get(tr, "isTranslatable")) ? 1 : 0;
+
+        char label[64] = {0};
+        extract_caption_name_text(json_object_get(tr, "name"), label, sizeof(label));
+        /* Si el nombre viene en un alfabeto que la fuente PGF no puede dibujar (ej. arabe/hindi/tailandes), usar codigo ISO */
+        int non_latin = 0;
+        for (const unsigned char *lp = (const unsigned char *)label; *lp; ) {
+            if (*lp < 0x80) {
+                lp++;
+            } else if ((*lp & 0xE0) == 0xC0 && lp[1]) {
+                unsigned int cp = ((unsigned int)(lp[0] & 0x1F) << 6) | (unsigned int)(lp[1] & 0x3F);
+                if (cp >= 0x0370) { non_latin = 1; break; }
+                lp += 2;
+            } else {
+                non_latin = 1;
+                break;
+            }
+        }
+        if (label[0] == '\0' || non_latin) {
+            const char *es_l = http_lang_code_to_spanish(lcode);
+            snprintf(label, sizeof(label), "%s%s",
+                     es_l ? es_l : lcode,
+                     is_auto ? " (auto)" : "");
+        }
+
+        int dup = 0;
+        for (int i = 0; i < found_cnt; i++) {
+            if (strcmp(found[i].lang, lcode) == 0 && found[i].is_auto == is_auto) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup || found_cnt >= YOUTUBE_MAX_CAPTION_TRACKS - 1) continue;
+
+        YoutubeCaptionTrack *dst = &found[found_cnt];
+        memset(dst, 0, sizeof(*dst));
+        snprintf(dst->lang, sizeof(dst->lang), "%s", lcode);
+        snprintf(dst->label, sizeof(dst->label), "%s", label);
+        snprintf(dst->base_url, sizeof(dst->base_url), "%s", burl);
+        dst->is_auto = is_auto;
+        dst->is_translatable = is_trans;
+
+        if (strncmp(lcode, pref_hl, 2) == 0) has_pref_lang = 1;
+        if (is_trans && first_translatable_idx < 0) first_translatable_idx = found_cnt;
+        found_cnt++;
+    }
+
+    if (found_cnt == 0) return;
+
+    /* Si no hay pista en el idioma activo pero alguna es traducible, agregar traduccion automatica */
+    if (!has_pref_lang && first_translatable_idx >= 0 && found_cnt < YOUTUBE_MAX_CAPTION_TRACKS) {
+        YoutubeCaptionTrack *dst = &found[found_cnt];
+        memset(dst, 0, sizeof(*dst));
+        snprintf(dst->lang, sizeof(dst->lang), "%s-tr", pref_hl);
+        snprintf(dst->label, sizeof(dst->label), "%s (%s)",
+                 i18n_lang_native_name(i18n_get_lang()), i18n_str(STR_TAG_TRANSLATED));
+        const char *src_u = found[first_translatable_idx].base_url;
+        snprintf(dst->base_url, sizeof(dst->base_url), "%s%stlang=%s",
+                 src_u, strchr(src_u, '?') ? "&" : "?", pref_hl);
+        dst->is_auto = 1;
+        dst->is_translatable = 0;
+        found_cnt++;
+    }
+
+    /* Ordenar: idioma activo primero, luego manuales antes que auto, luego alfabetico */
+    for (int i = 0; i < found_cnt; i++) {
+        for (int j = i + 1; j < found_cnt; j++) {
+            int pref_i = (strncmp(found[i].lang, pref_hl, 2) == 0) ? 1 : 0;
+            int pref_j = (strncmp(found[j].lang, pref_hl, 2) == 0) ? 1 : 0;
+            int swap = 0;
+            if (pref_j != pref_i) {
+                swap = pref_j > pref_i;
+            } else if (found[j].is_auto != found[i].is_auto) {
+                swap = found[j].is_auto < found[i].is_auto;
+            } else if (strcmp(found[j].label, found[i].label) < 0) {
+                swap = 1;
+            }
+            if (swap) {
+                YoutubeCaptionTrack tmp = found[i];
+                found[i] = found[j];
+                found[j] = tmp;
+            }
+        }
+    }
+
+    for (int i = 0; i < found_cnt; i++) {
+        s_caption_tracks[i] = found[i];
+    }
+    snprintf(s_caption_video_id, sizeof(s_caption_video_id), "%s", video_id);
+    s_caption_track_count = found_cnt;
+    vt_log(VT_LOG_INFO, "[InnerTube] Subtitulos detectados para %s: %d pistas (primera='%s')",
+           video_id, found_cnt, found[0].label);
+}
+
+static void append_cleaned_codepoint(unsigned int cp, char *out, size_t out_sz,
+                                     size_t *pos, int *last_was_space)
+{
+    /* Ignorar caracteres de control, formato invisible, bidi y marcas zero-width
+     * que la fuente PGF de PS Vita dibuja como guiones bajos '_' */
+    if (cp == '\r') return;
+    if (cp == '\n' || cp == 0x2028 || cp == 0x2029) {
+        while (*pos > 0 && out[*pos - 1] == ' ') (*pos)--;
+        if (*pos > 0 && out[*pos - 1] != '\n' && *pos + 1 < out_sz) {
+            out[(*pos)++] = '\n';
+        }
+        *last_was_space = 1;
+        return;
+    }
+    if (cp == ' ' || cp == '\t' || cp == 0x00A0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F ||
+        cp == 0x205F || cp == 0x3000) {
+        if (!(*last_was_space) && *pos + 1 < out_sz) {
+            out[(*pos)++] = ' ';
+            *last_was_space = 1;
+        }
+        return;
+    }
+    if (cp < 32 || (cp >= 0x007F && cp <= 0x009F) || cp == 0x00AD ||
+        cp == 0x034F || cp == 0x061C || cp == 0x180E ||
+        (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x206F) ||
+        cp == 0xFEFF || cp >= 0xFFF0) {
+        return;
+    }
+    /* Normalizar signos tipograficos comunes a ASCII limpio para PGF */
+    if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A || cp == 0x201B) {
+        cp = '\'';
+    } else if (cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0x201F) {
+        cp = '"';
+    } else if (cp == 0x2010 || cp == 0x2011 || cp == 0x2012 ||
+               cp == 0x2013 || cp == 0x2014 || cp == 0x2015) {
+        cp = '-';
+    } else if (cp == 0x2026) {
+        if (*pos + 3 < out_sz) {
+            out[(*pos)++] = '.';
+            out[(*pos)++] = '.';
+            out[(*pos)++] = '.';
+            *last_was_space = 0;
+        }
+        return;
+    }
+
+    if (cp < 0x80) {
+        if (*pos + 1 < out_sz) {
+            out[(*pos)++] = (char)cp;
+            *last_was_space = 0;
+        }
+    } else if (cp <= 0x7FF) {
+        if (*pos + 2 < out_sz) {
+            out[(*pos)++] = (char)(0xC0 | (cp >> 6));
+            out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+            *last_was_space = 0;
+        }
+    } else if (cp <= 0xFFFF) {
+        if (*pos + 3 < out_sz) {
+            out[(*pos)++] = (char)(0xE0 | (cp >> 12));
+            out[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+            *last_was_space = 0;
+        }
+    }
+}
+
+static void clean_caption_text(const char *in, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!in) return;
+
+    size_t pos = 0;
+    int in_tag = 0;
+    int last_was_space = 1;
+    const unsigned char *p = (const unsigned char *)in;
+
+    while (*p && pos + 4 < out_sz) {
+        if (*p == '<') {
+            in_tag = 1;
+            p++;
+            continue;
+        }
+        if (in_tag) {
+            if (*p == '>') in_tag = 0;
+            p++;
+            continue;
+        }
+        if (*p == '&') {
+            const char *semi = strchr((const char *)p, ';');
+            size_t elen = semi ? (size_t)(semi - (const char *)p) : 0;
+            if (semi && elen > 1 && elen <= 10) {
+                unsigned int cp = 0;
+                int matched = 1;
+                if (strncmp((const char *)p, "&amp;", 5) == 0) cp = '&';
+                else if (strncmp((const char *)p, "&quot;", 6) == 0) cp = '"';
+                else if (strncmp((const char *)p, "&apos;", 6) == 0) cp = '\'';
+                else if (strncmp((const char *)p, "&lt;", 4) == 0) cp = '<';
+                else if (strncmp((const char *)p, "&gt;", 4) == 0) cp = '>';
+                else if (strncmp((const char *)p, "&nbsp;", 6) == 0) cp = ' ';
+                else if (p[1] == '#') {
+                    if (p[2] == 'x' || p[2] == 'X') cp = (unsigned int)strtoul((const char *)p + 3, NULL, 16);
+                    else cp = (unsigned int)strtoul((const char *)p + 2, NULL, 10);
+                } else {
+                    matched = 0;
+                }
+                if (matched) {
+                    append_cleaned_codepoint(cp, out, out_sz, &pos, &last_was_space);
+                    p = (const unsigned char *)semi + 1;
+                    continue;
+                }
+            }
+        }
+
+        unsigned int cp = 0;
+        if (*p < 0x80) {
+            cp = *p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+            cp = ((unsigned int)(p[0] & 0x1F) << 6) | (unsigned int)(p[1] & 0x3F);
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = ((unsigned int)(p[0] & 0x0F) << 12) |
+                 ((unsigned int)(p[1] & 0x3F) << 6) |
+                 (unsigned int)(p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = ((unsigned int)(p[0] & 0x07) << 18) |
+                 ((unsigned int)(p[1] & 0x3F) << 12) |
+                 ((unsigned int)(p[2] & 0x3F) << 6) |
+                 (unsigned int)(p[3] & 0x3F);
+            p += 4;
+        } else {
+            p++;
+            continue;
+        }
+
+        append_cleaned_codepoint(cp, out, out_sz, &pos, &last_was_space);
+    }
+
+    while (pos > 0 && (out[pos - 1] == ' ' || out[pos - 1] == '\n')) {
+        pos--;
+    }
+    out[pos] = '\0';
+}
+
+static int parse_vtt_timestamp_ms(const char *s, unsigned int *out_ms)
+{
+    if (!s || !out_ms) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    unsigned int a = 0, b = 0, c = 0, ms = 0;
+    const char *p = s;
+    if (!isdigit((unsigned char)*p)) return -1;
+    a = (unsigned int)strtoul(p, (char **)&p, 10);
+    if (*p != ':') return -1;
+    p++;
+    if (!isdigit((unsigned char)*p)) return -1;
+    b = (unsigned int)strtoul(p, (char **)&p, 10);
+
+    if (*p == ':') {
+        /* HH:MM:SS.mmm */
+        p++;
+        if (!isdigit((unsigned char)*p)) return -1;
+        c = (unsigned int)strtoul(p, (char **)&p, 10);
+        if (*p == '.' || *p == ',') {
+            p++;
+            ms = (unsigned int)strtoul(p, NULL, 10);
+            if (ms > 999) ms = 999;
+        }
+        *out_ms = ((a * 3600U) + (b * 60U) + c) * 1000U + ms;
+        return 0;
+    } else if (*p == '.' || *p == ',') {
+        /* MM:SS.mmm */
+        p++;
+        ms = (unsigned int)strtoul(p, NULL, 10);
+        if (ms > 999) ms = 999;
+        *out_ms = ((a * 60U) + b) * 1000U + ms;
+        return 0;
+    }
+    return -1;
+}
+
+static void append_subtitle_cue(YoutubeSubtitleCue *out_cues, unsigned int max_cues,
+                                unsigned int *count, unsigned int start_ms,
+                                unsigned int end_ms, const char *raw_text)
+{
+    if (!out_cues || !count || !raw_text) return;
+    if (end_ms <= start_ms + 30) return;
+
+    char cleaned[192];
+    clean_caption_text(raw_text, cleaned, sizeof(cleaned));
+    if (cleaned[0] == '\0') return;
+
+    /* Eliminar linea duplicada superior tipica del modo rolling (ASR) de YouTube */
+    if (*count > 0) {
+        YoutubeSubtitleCue *prev = &out_cues[*count - 1];
+        if (strcmp(prev->text, cleaned) == 0 && start_ms <= prev->end_ms + 500) {
+            if (end_ms > prev->end_ms) prev->end_ms = end_ms;
+            return;
+        }
+        char *nl = strchr(cleaned, '\n');
+        if (nl) {
+            size_t l1_len = (size_t)(nl - cleaned);
+            size_t prev_len = strlen(prev->text);
+            if (l1_len > 0 && l1_len <= prev_len &&
+                strncmp(prev->text + (prev_len - l1_len), cleaned, l1_len) == 0 &&
+                nl[1] != '\0') {
+                char only_new[192];
+                snprintf(only_new, sizeof(only_new), "%s", nl + 1);
+                snprintf(cleaned, sizeof(cleaned), "%s", only_new);
+            }
+        }
+    }
+
+    if (*count >= max_cues) return;
+    YoutubeSubtitleCue *cue = &out_cues[(*count)++];
+    cue->start_ms = start_ms;
+    cue->end_ms = end_ms;
+    snprintf(cue->text, sizeof(cue->text), "%s", cleaned);
+}
+
+static unsigned int parse_webvtt_subtitles(const char *data, YoutubeSubtitleCue *out_cues,
+                                           unsigned int max_cues)
+{
+    unsigned int count = 0;
+    const char *p = data;
+    while (*p && count < max_cues) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        const char *arrow = NULL;
+        for (size_t i = 0; i + 3 <= len; i++) {
+            if (p[i] == '-' && p[i + 1] == '-' && p[i + 2] == '>') {
+                arrow = p + i;
+                break;
+            }
+        }
+        if (arrow) {
+            unsigned int s_ms = 0, e_ms = 0;
+            if (parse_vtt_timestamp_ms(p, &s_ms) == 0 &&
+                parse_vtt_timestamp_ms(arrow + 3, &e_ms) == 0) {
+                char block[512];
+                size_t bpos = 0;
+                block[0] = '\0';
+                const char *q = eol ? (eol + 1) : (p + len);
+                while (*q) {
+                    const char *qeol = strchr(q, '\n');
+                    size_t qlen = qeol ? (size_t)(qeol - q) : strlen(q);
+                    size_t tlen = qlen;
+                    while (tlen > 0 && (q[tlen - 1] == '\r' || q[tlen - 1] == ' ')) tlen--;
+                    if (tlen == 0) {
+                        p = qeol ? (qeol + 1) : (q + qlen);
+                        break;
+                    }
+                    if (bpos > 0 && bpos + 1 < sizeof(block)) {
+                        block[bpos++] = '\n';
+                    }
+                    if (bpos + tlen >= sizeof(block)) tlen = sizeof(block) - 1 - bpos;
+                    if (tlen > 0) {
+                        memcpy(block + bpos, q, tlen);
+                        bpos += tlen;
+                        block[bpos] = '\0';
+                    }
+                    q = qeol ? (qeol + 1) : (q + qlen);
+                    p = q;
+                }
+                append_subtitle_cue(out_cues, max_cues, &count, s_ms, e_ms, block);
+                continue;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return count;
+}
+
+static unsigned int parse_xml_subtitles(const char *data, YoutubeSubtitleCue *out_cues,
+                                        unsigned int max_cues)
+{
+    unsigned int count = 0;
+    const char *p = data;
+    while (*p && count < max_cues) {
+        const char *tag = strstr(p, "<text ");
+        if (!tag) break;
+        const char *gt = strchr(tag, '>');
+        if (!gt) break;
+        const char *close = strstr(gt + 1, "</text>");
+        if (!close) break;
+
+        double start_s = 0.0, dur_s = 3.0;
+        const char *sp = strstr(tag, "start=\"");
+        if (sp && sp < gt) start_s = strtod(sp + 7, NULL);
+        const char *dp = strstr(tag, "dur=\"");
+        if (dp && dp < gt) dur_s = strtod(dp + 5, NULL);
+        if (dur_s <= 0.05) dur_s = 2.5;
+
+        size_t inner_len = (size_t)(close - (gt + 1));
+        char raw[512];
+        if (inner_len >= sizeof(raw)) inner_len = sizeof(raw) - 1;
+        memcpy(raw, gt + 1, inner_len);
+        raw[inner_len] = '\0';
+
+        unsigned int s_ms = (unsigned int)(start_s * 1000.0);
+        unsigned int e_ms = s_ms + (unsigned int)(dur_s * 1000.0);
+        append_subtitle_cue(out_cues, max_cues, &count, s_ms, e_ms, raw);
+        p = close + 7;
+    }
+    return count;
+}
+
+static int fetch_caption_raw_curl(const char *url, InnerTubeBuffer *out_buf, long *out_http)
+{
+    if (!url || !out_buf) return -1;
+    memset(out_buf, 0, sizeof(*out_buf));
+    if (out_http) *out_http = 0;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return -1;
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, innertube_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_buf);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    if (out_http) *out_http = code;
+
+    if (res != CURLE_OK || code < 200 || code >= 300 || !out_buf->data || out_buf->size == 0) {
+        free(out_buf->data);
+        out_buf->data = NULL;
+        out_buf->size = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int innertube_fetch_subtitles(const char *base_url,
+                              YoutubeSubtitleCue *out_cues,
+                              unsigned int max_cues)
+{
+    if (!base_url || !base_url[0] || !out_cues || max_cues == 0) return -1;
+
+    /* Construir URL solicitando formato WebVTT (muy compacto y limpio) */
+    char vtt_url[1664];
+    const char *fmt_pos = strstr(base_url, "fmt=");
+    if (fmt_pos) {
+        size_t prefix_len = (size_t)(fmt_pos - base_url);
+        const char *after = strchr(fmt_pos, '&');
+        if (prefix_len < sizeof(vtt_url) - 32) {
+            memcpy(vtt_url, base_url, prefix_len);
+            vtt_url[prefix_len] = '\0';
+            snprintf(vtt_url + prefix_len, sizeof(vtt_url) - prefix_len,
+                     "fmt=vtt%s", after ? after : "");
+        } else {
+            snprintf(vtt_url, sizeof(vtt_url), "%s", base_url);
+        }
+    } else {
+        snprintf(vtt_url, sizeof(vtt_url), "%s%sfmt=vtt",
+                 base_url, strchr(base_url, '?') ? "&" : "?");
+    }
+
+    InnerTubeBuffer buf;
+    long http_code = 0;
+    unsigned int count = 0;
+
+    if (fetch_caption_raw_curl(vtt_url, &buf, &http_code) == 0 && buf.data) {
+        count = parse_webvtt_subtitles(buf.data, out_cues, max_cues);
+        if (count == 0 && strstr(buf.data, "<text ") != NULL) {
+            count = parse_xml_subtitles(buf.data, out_cues, max_cues);
+        }
+        vt_log(VT_LOG_INFO, "[InnerTube] Subtitulos descargados (vtt): %u cues (http=%ld bytes=%u)",
+               count, http_code, (unsigned int)buf.size);
+        free(buf.data);
+    }
+
+    /* Respaldo: intentar base_url original (XML timedtext) si VTT devolvio 0 cues */
+    if (count == 0 && strcmp(vtt_url, base_url) != 0) {
+        if (fetch_caption_raw_curl(base_url, &buf, &http_code) == 0 && buf.data) {
+            if (strstr(buf.data, "<text ") != NULL) {
+                count = parse_xml_subtitles(buf.data, out_cues, max_cues);
+            } else {
+                count = parse_webvtt_subtitles(buf.data, out_cues, max_cues);
+            }
+            vt_log(VT_LOG_INFO, "[InnerTube] Subtitulos respaldo (xml): %u cues (http=%ld bytes=%u)",
+                   count, http_code, (unsigned int)buf.size);
+            free(buf.data);
+        }
+    }
+
+    return (int)count;
 }
 
 static int pick_best_mp4_from_player_json(json_t *root, unsigned int max_quality,
@@ -4025,6 +4619,7 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
             }
             int is_adaptive = 0;
             unsigned int sel_h = 0;
+            extract_caption_tracks_from_player_json(root, video_id);
             int ok = pick_best_mp4_from_player_json(root, max_quality > 0 ? max_quality : 720,
                                                     out_url, out_size,
                                                     out_audio_url, audio_size,

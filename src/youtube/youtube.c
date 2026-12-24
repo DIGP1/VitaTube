@@ -2,6 +2,7 @@
 #include "../innertube/innertube.h"
 #include "../vps/vps.h"
 #include "log.h"
+#include "i18n.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,7 +368,7 @@ static void load_config(void)
         file = fopen("ux0:data/VitaTube/config.ini", "w");
         if (file) {
             fprintf(file, "api_url=%s\nproxy_url=%s\nstream_api_url=%s\nregion=auto\n"
-                    "max_quality=480\nautoplay=1\n", PIPED_API, PIPED_PROXY, STREAM_API_BASE_URL);
+                    "max_quality=480\nautoplay=1\nlang=auto\n", PIPED_API, PIPED_PROXY, STREAM_API_BASE_URL);
             fclose(file);
         }
         return;
@@ -409,6 +410,11 @@ static void load_config(void)
             int a = 1;
             if (sscanf(line + 9, "%d", &a) == 1) {
                 autoplay_enabled = (a != 0);
+            }
+        } else if (strncmp(line, "lang=", 5) == 0) {
+            char lbuf[16];
+            if (sscanf(line + 5, "%15s", lbuf) == 1) {
+                i18n_set_mode_code(lbuf);
             }
         }
     }
@@ -613,10 +619,10 @@ int youtube_search_videos(const char *query, YoutubeVideo *videos, unsigned int 
     unsigned int count = 0;
     InnerTubeClientType client = s_oauth_session.logged_in ? IT_CLIENT_TV : IT_CLIENT_WEB;
     InnerTubeStatus st = innertube_search(&s_oauth_session, client, query,
-                                          "es", region_code, videos, capacity, &count);
+                                          i18n_get_hl(), region_code, videos, capacity, &count);
     if ((st != IT_OK || count == 0) && client == IT_CLIENT_TV) {
         st = innertube_search(&s_oauth_session, IT_CLIENT_WEB, query,
-                              "es", region_code, videos, capacity, &count);
+                              i18n_get_hl(), region_code, videos, capacity, &count);
     }
     return (count > 0) ? (int)count : -1;
 }
@@ -627,7 +633,7 @@ int youtube_search_shorts(const char *query, YoutubeVideo *videos, unsigned int 
 
     unsigned int count = 0;
     InnerTubeStatus st = innertube_search_shorts(&s_oauth_session, query,
-                                                 "es", region_code,
+                                                 i18n_get_hl(), region_code,
                                                  videos, capacity, &count);
     return (st == IT_OK && count > 0) ? (int)count : 0;
 }
@@ -705,8 +711,8 @@ int youtube_suggestions(const char *query, char suggestions[][64], unsigned int 
 
     /* Endpoint oficial de autocompletado de Google/YouTube */
     written = snprintf(url, sizeof(url),
-                       "http://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=es&q=%s",
-                       encoded_query);
+                       "http://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=%s&q=%s",
+                       i18n_get_hl(), encoded_query);
     if (written < 0 || written >= (int)sizeof(url)) return -1;
 
     result = http_get(url, response, sizeof(response));
@@ -780,7 +786,7 @@ int youtube_get_stream_urls(const char *video_id,
     http_set_preferred_quality(q);
     http_set_preferred_fps(youtube_preferred_fps());
     if (innertube_extract_direct_stream(&s_oauth_session, video_id, q,
-                                        "es", region_code,
+                                        i18n_get_hl(), region_code,
                                         video_url, (size_t)video_size,
                                         audio_url, (size_t)audio_size) == IT_OK &&
         video_url[0] != '\0') {
@@ -858,7 +864,7 @@ int youtube_home(YoutubeVideo *videos, unsigned int capacity)
     InnerTubeClientType client = s_oauth_session.logged_in ? IT_CLIENT_TV : IT_CLIENT_WEB;
     InnerTubeStatus st = innertube_browse(&s_oauth_session, client,
                                           INNERTUBE_BROWSE_HOME,
-                                          "es", region_code,
+                                          i18n_get_hl(), region_code,
                                           videos, capacity, &count);
     if (st == IT_OK && count > 0) {
         return (int)count;
@@ -866,7 +872,7 @@ int youtube_home(YoutubeVideo *videos, unsigned int capacity)
 
     /* Si YouTube devuelve Home vacio para un visitante sin sesion/historial, cargar populares de la region */
     st = innertube_search(&s_oauth_session, IT_CLIENT_WEB,
-                          "videojuegos musica", "es", region_code,
+                          "videojuegos musica", i18n_get_hl(), region_code,
                           videos, capacity, &count);
     return (count > 0) ? (int)count : -1;
 }
@@ -875,7 +881,7 @@ int youtube_more_home(YoutubeVideo *videos, unsigned int capacity)
 {
     unsigned int count = 0;
     InnerTubeStatus st = innertube_fetch_more_home(&s_oauth_session,
-                                                   "es", region_code,
+                                                   i18n_get_hl(), region_code,
                                                    videos, capacity, &count);
     return (st == IT_OK && count > 0) ? (int)count : -1;
 }
@@ -885,7 +891,7 @@ int youtube_shorts(YoutubeVideo *videos, unsigned int capacity)
     unsigned int count = 0;
     InnerTubeStatus st = innertube_browse(&s_oauth_session, IT_CLIENT_WEB,
                                           INNERTUBE_BROWSE_SHORTS,
-                                          "es", region_code,
+                                          i18n_get_hl(), region_code,
                                           videos, capacity, &count);
     return (st == IT_OK && count > 0) ? (int)count : -1;
 }
@@ -894,7 +900,7 @@ int youtube_more_shorts(YoutubeVideo *videos, unsigned int capacity)
 {
     unsigned int count = 0;
     InnerTubeStatus st = innertube_fetch_more_shorts(&s_oauth_session,
-                                                     "es", region_code,
+                                                     i18n_get_hl(), region_code,
                                                      videos, capacity, &count);
     return (st == IT_OK && count > 0) ? (int)count : -1;
 }
@@ -905,7 +911,7 @@ int youtube_trending(YoutubeVideo *videos, unsigned int capacity)
 
     InnerTubeStatus st = innertube_browse(&s_oauth_session, IT_CLIENT_WEB,
                                           INNERTUBE_BROWSE_TRENDING,
-                                          "es", region_code,
+                                          i18n_get_hl(), region_code,
                                           videos, capacity, &count);
     if (st == IT_OK && count > 0) {
         vt_log(VT_LOG_INFO, "[YouTube] InnerTube Tendencias cargadas (%u videos)", count);
@@ -924,12 +930,12 @@ int youtube_subscriptions(YoutubeVideo *videos, unsigned int capacity)
     if (s_oauth_session.logged_in) {
         InnerTubeStatus st = innertube_browse(&s_oauth_session, IT_CLIENT_TV,
                                               INNERTUBE_BROWSE_SUBSCRIPTIONS,
-                                              "es", region_code,
+                                              i18n_get_hl(), region_code,
                                               videos, capacity, &total_count);
         if (st != IT_OK || total_count == 0) {
             st = innertube_browse(&s_oauth_session, IT_CLIENT_WEB,
                                   INNERTUBE_BROWSE_SUBSCRIPTIONS,
-                                  "es", region_code,
+                                  i18n_get_hl(), region_code,
                                   videos, capacity, &total_count);
         }
     }
@@ -939,7 +945,7 @@ int youtube_subscriptions(YoutubeVideo *videos, unsigned int capacity)
         YoutubeVideo ch_vids[12];
         unsigned int ch_cnt = 0;
         if (innertube_search(&s_oauth_session, IT_CLIENT_WEB,
-                             s_sub_channels[c], "es", region_code,
+                             s_sub_channels[c], i18n_get_hl(), region_code,
                              ch_vids, 8, &ch_cnt) == IT_OK && ch_cnt > 0) {
             unsigned int added_for_channel = 0;
             for (unsigned int i = 0; i < ch_cnt && total_count < capacity && added_for_channel < 4; i++) {
@@ -969,7 +975,7 @@ int youtube_get_comments(const char *video_id,
     if (!video_id || !video_id[0] || !out_comments || max_comments == 0) return 0;
 
     unsigned int count = 0;
-    innertube_get_comments(&s_oauth_session, video_id, "es", region_code,
+    innertube_get_comments(&s_oauth_session, video_id, i18n_get_hl(), region_code,
                            out_channel, (size_t)channel_sz,
                            out_avatar_url, (size_t)avatar_sz,
                            out_comments, max_comments, &count);
@@ -1002,7 +1008,7 @@ int youtube_get_channel_page(const char *channel_id, const char *channel_name,
 {
     if (!out_page) return -1;
     InnerTubeStatus st = innertube_fetch_channel(&s_oauth_session, channel_id, channel_name,
-                                                 "es", region_code, out_page);
+                                                 i18n_get_hl(), region_code, out_page);
     return (st == IT_OK) ? 0 : -1;
 }
 
@@ -1018,7 +1024,7 @@ int youtube_is_video_watched(const char *video_id)
 
 void youtube_report_watch(const char *video_id)
 {
-    innertube_report_watch(&s_oauth_session, video_id, "es", region_code);
+    innertube_report_watch(&s_oauth_session, video_id, i18n_get_hl(), region_code);
 }
 
 int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
@@ -1146,7 +1152,25 @@ void youtube_save_config(void)
     }
     fprintf(file, "max_quality=%u\n", max_quality);
     fprintf(file, "autoplay=%d\n", autoplay_enabled ? 1 : 0);
+    fprintf(file, "lang=%s\n", i18n_get_mode_code());
     fclose(file);
-    vt_log(VT_LOG_INFO, "[Config] Guardado quality=%up autoplay=%d",
-           max_quality, autoplay_enabled);
+    vt_log(VT_LOG_INFO, "[Config] Guardado quality=%up autoplay=%d lang=%s",
+           max_quality, autoplay_enabled, i18n_get_mode_code());
+}
+
+void youtube_clear_caption_tracks(void)
+{
+    innertube_clear_caption_tracks();
+}
+
+int youtube_get_caption_tracks(YoutubeCaptionTrack *out, int max_count)
+{
+    return innertube_get_caption_tracks(out, max_count);
+}
+
+int youtube_fetch_subtitles(const char *base_url,
+                            YoutubeSubtitleCue *out_cues,
+                            unsigned int max_cues)
+{
+    return innertube_fetch_subtitles(base_url, out_cues, max_cues);
 }

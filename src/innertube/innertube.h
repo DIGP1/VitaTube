@@ -209,6 +209,13 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
                                                 char *out_audio_url,
                                                 size_t audio_size);
 
+/* Subtitulos (captionTracks extraidos de /player + descarga/parseo WebVTT/XML) */
+void innertube_clear_caption_tracks(void);
+int innertube_get_caption_tracks(YoutubeCaptionTrack *out, int max_count);
+int innertube_fetch_subtitles(const char *base_url,
+                              YoutubeSubtitleCue *out_cues,
+                              unsigned int max_cues);
+
 #ifdef __cplusplus
 }
 #endif

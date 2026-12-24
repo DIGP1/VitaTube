@@ -23,6 +23,23 @@ typedef struct YoutubeComment {
     char likes[24];
 } YoutubeComment;
 
+#define YOUTUBE_MAX_CAPTION_TRACKS 48
+#define YOUTUBE_MAX_SUBTITLE_CUES  1500
+
+typedef struct YoutubeCaptionTrack {
+    char lang[24];
+    char label[64];
+    char base_url[1536];
+    int is_auto;
+    int is_translatable;
+} YoutubeCaptionTrack;
+
+typedef struct YoutubeSubtitleCue {
+    unsigned int start_ms;
+    unsigned int end_ms;
+    char text[192];
+} YoutubeSubtitleCue;
+
 typedef struct YoutubeChannelBrief {
     char channel_id[48];
     char name[96];
@@ -107,6 +124,12 @@ int youtube_get_channel_page(const char *channel_id, const char *channel_name,
 void youtube_mark_video_watched(const char *video_id);
 int youtube_is_video_watched(const char *video_id);
 void youtube_report_watch(const char *video_id);
+
+void youtube_clear_caption_tracks(void);
+int youtube_get_caption_tracks(YoutubeCaptionTrack *out, int max_count);
+int youtube_fetch_subtitles(const char *base_url,
+                            YoutubeSubtitleCue *out_cues,
+                            unsigned int max_cues);
 
 int youtube_search(const char *query, char *response, unsigned int size);
 int youtube_suggestions(const char *query, char suggestions[][64], unsigned int max_count);

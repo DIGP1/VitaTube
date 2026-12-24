@@ -1,5 +1,6 @@
 #include "http.h"
 #include "log.h"
+#include "i18n.h"
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/net/http.h>
@@ -12,6 +13,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 
 #define BROWSER_USER_AGENT "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -248,9 +250,157 @@ static HttpQualityOption s_avail_qualities[HTTP_MAX_QUALITIES];
 static volatile int s_avail_quality_count = 0;
 static volatile unsigned int s_active_height = 0;
 static volatile unsigned int s_active_fps = 0;
+static char s_preferred_audio_id[64] = "";
+static HttpAudioTrackOption s_avail_audio_tracks[HTTP_MAX_AUDIO_TRACKS];
+static volatile int s_avail_audio_count = 0;
+static char s_active_audio_id[64] = "";
+static char s_active_audio_label[64] = "";
 static volatile int s_high_bitrate_stream = 0;
 static volatile uint64_t *s_stream_read_pos_ptr = NULL;
 static volatile int *s_stream_urgent_ptr = NULL;
+
+static int http_strcasestr_has(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+const char *http_lang_code_to_spanish(const char *lang)
+{
+    if (!lang || !lang[0]) return NULL;
+    static const struct { const char *code; const char *name; } map[] = {
+        {"es-419", "Espanol (Latam)"},
+        {"es-MX",  "Espanol (Mexico)"},
+        {"es-US",  "Espanol (EE.UU.)"},
+        {"es-ES",  "Espanol (Espana)"},
+        {"es",     "Espanol"},
+        {"en-US",  "Ingles (EE.UU.)"},
+        {"en-GB",  "Ingles (Reino Unido)"},
+        {"en-IN",  "Ingles (India)"},
+        {"en",     "Ingles"},
+        {"pt-BR",  "Portugues (Brasil)"},
+        {"pt-PT",  "Portugues (Portugal)"},
+        {"pt",     "Portugues"},
+        {"fr-CA",  "Frances (Canada)"},
+        {"fr",     "Frances"},
+        {"de",     "Aleman"},
+        {"it",     "Italiano"},
+        {"ru",     "Ruso"},
+        {"ja",     "Japones"},
+        {"ko",     "Coreano"},
+        {"zh-Hans","Chino (Simplificado)"},
+        {"zh-CN",  "Chino (Simplificado)"},
+        {"zh-Hant","Chino (Tradicional)"},
+        {"zh-TW",  "Chino (Tradicional)"},
+        {"zh",     "Chino"},
+        {"ar",     "Arabe"},
+        {"hi",     "Hindi"},
+        {"bn",     "Bengali"},
+        {"id",     "Indonesio"},
+        {"vi",     "Vietnamita"},
+        {"th",     "Tailandes"},
+        {"tr",     "Turco"},
+        {"pl",     "Polaco"},
+        {"nl",     "Neerlandes"},
+        {"sv",     "Sueco"},
+        {"uk",     "Ucraniano"},
+        {"ro",     "Rumano"},
+        {"el",     "Griego"},
+        {"he",     "Hebreo"},
+        {"iw",     "Hebreo"},
+        {"fa",     "Persa"},
+        {"ur",     "Urdu"},
+        {"ta",     "Tamil"},
+        {"te",     "Telugu"},
+        {"mr",     "Marati"},
+        {"gu",     "Guyarati"},
+        {"kn",     "Canares"},
+        {"ml",     "Malabar"},
+        {"pa",     "Panyabi"},
+        {"fil",    "Filipino"},
+        {"tl",     "Tagalo"},
+        {"ms",     "Malayo"},
+        {"cs",     "Checo"},
+        {"hu",     "Hungaro"},
+        {"fi",     "Finlandes"},
+        {"da",     "Danes"},
+        {"no",     "Noruego"},
+        {"nb",     "Noruego"},
+        {"sk",     "Eslovaco"},
+        {"bg",     "Bulgaro"},
+        {"hr",     "Croata"},
+        {"sr",     "Serbio"},
+        {"ca",     "Catalan"},
+        {"sw",     "Suajili"},
+        {"am",     "Amarico"},
+        {"my",     "Birmano"},
+        {"km",     "Jemer"},
+        {"lo",     "Lao"},
+        {"ne",     "Nepali"},
+        {"si",     "Cingales"},
+        {"uz",     "Uzbeko"},
+        {"kk",     "Kazajo"},
+        {"az",     "Azeri"},
+        {"ka",     "Georgiano"},
+        {"hy",     "Armenio"},
+        {NULL, NULL}
+    };
+    /* Coincidencia exacta primero (ej. es-419, pt-BR) */
+    for (int i = 0; map[i].code != NULL; i++) {
+        if (strcasecmp(lang, map[i].code) == 0) {
+            return map[i].name;
+        }
+    }
+    /* Coincidencia por prefijo antes del '-' (ej. ar-SA -> ar) */
+    char base[16] = {0};
+    size_t blen = 0;
+    while (lang[blen] && lang[blen] != '-' && lang[blen] != '_' && blen + 1 < sizeof(base)) {
+        base[blen] = lang[blen];
+        blen++;
+    }
+    base[blen] = '\0';
+    for (int i = 0; map[i].code != NULL; i++) {
+        if (strcasecmp(base, map[i].code) == 0) {
+            return map[i].name;
+        }
+    }
+    return NULL;
+}
+
+static int http_has_non_latin_script(const char *s)
+{
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80) {
+            p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+            unsigned int cp = ((unsigned int)(p[0] & 0x1F) << 6) | (unsigned int)(p[1] & 0x3F);
+            if (cp >= 0x0370) return 1; /* Fuera de Latin/acentos */
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            return 1; /* Arabe, Devanagari, Bengali, Tailandes, CJK, etc. */
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            return 1;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
 
 void http_set_preferred_quality(unsigned int max_quality)
 {
@@ -300,6 +450,54 @@ int http_get_active_quality(unsigned int *out_height, unsigned int *out_fps)
     if (s_active_height == 0) return 0;
     if (out_height) *out_height = s_active_height;
     if (out_fps) *out_fps = s_active_fps > 0 ? s_active_fps : 30;
+    return 1;
+}
+
+void http_set_preferred_audio_track(const char *track_id)
+{
+    if (!track_id || !track_id[0]) {
+        s_preferred_audio_id[0] = '\0';
+        return;
+    }
+    snprintf(s_preferred_audio_id, sizeof(s_preferred_audio_id), "%s", track_id);
+}
+
+const char *http_get_preferred_audio_track(void)
+{
+    return s_preferred_audio_id;
+}
+
+void http_clear_available_audio_tracks(void)
+{
+    s_avail_audio_count = 0;
+    s_active_audio_id[0] = '\0';
+    s_active_audio_label[0] = '\0';
+}
+
+int http_get_available_audio_tracks(HttpAudioTrackOption *out, int max_count)
+{
+    int cnt = s_avail_audio_count;
+    if (cnt < 0) cnt = 0;
+    if (cnt > HTTP_MAX_AUDIO_TRACKS) cnt = HTTP_MAX_AUDIO_TRACKS;
+    if (out && max_count > 0) {
+        if (cnt > max_count) cnt = max_count;
+        for (int i = 0; i < cnt; i++) {
+            out[i] = s_avail_audio_tracks[i];
+        }
+    }
+    return cnt;
+}
+
+int http_get_active_audio_track(char *out_id, unsigned int id_sz,
+                                char *out_label, unsigned int label_sz)
+{
+    if (s_active_audio_label[0] == '\0' && s_active_audio_id[0] == '\0') return 0;
+    if (out_id && id_sz > 0) {
+        snprintf(out_id, id_sz, "%s", s_active_audio_id);
+    }
+    if (out_label && label_sz > 0) {
+        snprintf(out_label, label_sz, "%s", s_active_audio_label);
+    }
     return 1;
 }
 
@@ -1162,9 +1360,20 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
     }
 
     if (best_dual_url[0] != '\0' && out_aud_url && aud_sz > 0) {
-        /* Buscar la pista de audio en idioma ORIGINAL del grupo elegido */
+        /* Descubrir TODAS las pistas de audio disponibles (#EXT-X-MEDIA:TYPE=AUDIO) */
+        typedef struct {
+            HttpAudioTrackOption opt;
+            char uri[2048];
+            int group_rank;
+            int score;
+        } FoundAudioTrack;
+
+        FoundAudioTrack *found_a = (FoundAudioTrack *)calloc(HTTP_MAX_AUDIO_TRACKS, sizeof(FoundAudioTrack));
+        int found_a_count = 0;
         int best_aud_score = -10000;
         char best_aud_url[2048] = {0};
+        char best_aud_id[64] = {0};
+        char best_aud_label[64] = {0};
 
         p = manifest;
         while (*p) {
@@ -1180,22 +1389,112 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                     if (strstr(mline, "TYPE=AUDIO") != NULL) {
                         char gid[64] = {0};
                         char auri[2048] = {0};
+                        char aname[64] = {0};
+                        char alang[24] = {0};
                         if (extract_attr_quoted(mline, "GROUP-ID=\"", gid, sizeof(gid)) == 0 &&
                             extract_attr_quoted(mline, "URI=\"", auri, sizeof(auri)) == 0) {
-                            int ascore = 0;
+                            extract_attr_quoted(mline, "NAME=\"", aname, sizeof(aname));
+                            extract_attr_quoted(mline, "LANGUAGE=\"", alang, sizeof(alang));
+
+                            int group_rank = 0;
                             if (best_audio_group[0] != '\0' && strcmp(gid, best_audio_group) == 0) {
-                                ascore += 1000;
+                                group_rank = 2;
                             } else if (strcmp(gid, "234") == 0) {
-                                ascore += 500;
+                                group_rank = 1;
                             }
-                            if (strstr(mline, "DEFAULT=YES") != NULL) ascore += 2000;
-                            if (strstr(mline, "original") != NULL) ascore += 1500;
+
+                            int is_def = (strstr(mline, "DEFAULT=YES") != NULL) ? 1 : 0;
+                            int is_orig = http_strcasestr_has(mline, "original") ? 1 : 0;
+                            int is_auto_dub = http_strcasestr_has(mline, "dubbed-auto") ? 1 : 0;
+                            int is_dubbed = (!is_orig && http_strcasestr_has(mline, "dubbed")) ? 1 : 0;
+
+                            int ascore = group_rank * 500;
+                            if (is_def) ascore += 2000;
+                            if (is_orig) ascore += 1500;
                             if (strstr(mline, "AUTOSELECT=YES") != NULL) ascore += 200;
-                            if (strstr(mline, "dubbed-auto") != NULL) ascore -= 2500;
+                            if (is_auto_dub) ascore -= 2500;
+
+                            /* Nombre legible compatible con la fuente PGF de PS Vita */
+                            char label_buf[64];
+                            const char *es_name = http_lang_code_to_spanish(alang);
+                            const char *tag_orig = i18n_str(STR_TAG_ORIGINAL);
+                            const char *tag_auto = i18n_str(STR_TAG_AUTO);
+                            const char *tag_dub  = i18n_str(STR_TAG_DUBBED);
+                            if (es_name) {
+                                if (is_orig) {
+                                    snprintf(label_buf, sizeof(label_buf), "%s (%s)", es_name, tag_orig);
+                                } else if (is_auto_dub) {
+                                    snprintf(label_buf, sizeof(label_buf), "%s (%s)", es_name, tag_auto);
+                                } else if (is_dubbed) {
+                                    snprintf(label_buf, sizeof(label_buf), "%s (%s)", es_name, tag_dub);
+                                } else {
+                                    snprintf(label_buf, sizeof(label_buf), "%s", es_name);
+                                }
+                            } else if (aname[0] != '\0' && !http_has_non_latin_script(aname)) {
+                                snprintf(label_buf, sizeof(label_buf), "%s", aname);
+                            } else if (alang[0] != '\0') {
+                                snprintf(label_buf, sizeof(label_buf), "%s%s%s%s", alang,
+                                         (is_orig || is_dubbed) ? " (" : "",
+                                         is_orig ? tag_orig : (is_dubbed ? tag_dub : ""),
+                                         (is_orig || is_dubbed) ? ")" : "");
+                            } else {
+                                snprintf(label_buf, sizeof(label_buf), "%s", tag_orig);
+                            }
+
+                            /* Clave unica estable basada en codigo de idioma + tipo (orig/auto/dub) */
+                            char id_buf[64];
+                            snprintf(id_buf, sizeof(id_buf), "%s|%d|%d|%s",
+                                     alang[0] ? alang : "und", is_orig, is_auto_dub,
+                                     es_name ? es_name : label_buf);
+
+                            if (found_a) {
+                                int existing = -1;
+                                for (int ai = 0; ai < found_a_count; ai++) {
+                                    if (strcmp(found_a[ai].opt.id, id_buf) == 0) {
+                                        existing = ai;
+                                        break;
+                                    }
+                                }
+                                if (existing >= 0) {
+                                    if (group_rank > found_a[existing].group_rank) {
+                                        snprintf(found_a[existing].uri, sizeof(found_a[existing].uri), "%s", auri);
+                                        found_a[existing].group_rank = group_rank;
+                                        found_a[existing].score = ascore;
+                                        found_a[existing].opt.is_default = is_def;
+                                        found_a[existing].opt.is_original = is_orig;
+                                    }
+                                } else {
+                                    int target_idx = -1;
+                                    if (found_a_count < HTTP_MAX_AUDIO_TRACKS) {
+                                        target_idx = found_a_count++;
+                                    } else if (is_orig || is_def) {
+                                        /* Garantizar que Original/Default siempre entre aunque haya >48 idiomas */
+                                        for (int ai = found_a_count - 1; ai >= 0; ai--) {
+                                            if (!found_a[ai].opt.is_original && !found_a[ai].opt.is_default) {
+                                                target_idx = ai;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (target_idx >= 0) {
+                                        FoundAudioTrack *slot = &found_a[target_idx];
+                                        snprintf(slot->opt.id, sizeof(slot->opt.id), "%s", id_buf);
+                                        snprintf(slot->opt.lang, sizeof(slot->opt.lang), "%s", alang);
+                                        snprintf(slot->opt.label, sizeof(slot->opt.label), "%s", label_buf);
+                                        slot->opt.is_default = is_def;
+                                        slot->opt.is_original = is_orig;
+                                        snprintf(slot->uri, sizeof(slot->uri), "%s", auri);
+                                        slot->group_rank = group_rank;
+                                        slot->score = ascore;
+                                    }
+                                }
+                            }
 
                             if (ascore > best_aud_score) {
                                 best_aud_score = ascore;
                                 snprintf(best_aud_url, sizeof(best_aud_url), "%s", auri);
+                                snprintf(best_aud_id, sizeof(best_aud_id), "%s", id_buf);
+                                snprintf(best_aud_label, sizeof(best_aud_label), "%s", label_buf);
                             }
                         }
                     }
@@ -1206,9 +1505,75 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
             p = eol + 1;
         }
 
+        if (found_a && found_a_count > 0) {
+            /* Ordenar pistas: Original primero, luego Default, luego idioma activo, luego Ingles, luego alfabetico */
+            const char *pref_hl = i18n_get_hl();
+            for (int i = 0; i < found_a_count; i++) {
+                for (int j = i + 1; j < found_a_count; j++) {
+                    int pref_i = (strncmp(found_a[i].opt.lang, pref_hl, 2) == 0) ? 1 : 0;
+                    int pref_j = (strncmp(found_a[j].opt.lang, pref_hl, 2) == 0) ? 1 : 0;
+                    int en_i = (strncmp(found_a[i].opt.lang, "en", 2) == 0) ? 1 : 0;
+                    int en_j = (strncmp(found_a[j].opt.lang, "en", 2) == 0) ? 1 : 0;
+                    int swap = 0;
+                    if (found_a[j].opt.is_original != found_a[i].opt.is_original) {
+                        swap = found_a[j].opt.is_original > found_a[i].opt.is_original;
+                    } else if (found_a[j].opt.is_default != found_a[i].opt.is_default) {
+                        swap = found_a[j].opt.is_default > found_a[i].opt.is_default;
+                    } else if (pref_j != pref_i) {
+                        swap = pref_j > pref_i;
+                    } else if (en_j != en_i) {
+                        swap = en_j > en_i;
+                    } else if (strcmp(found_a[j].opt.label, found_a[i].opt.label) < 0) {
+                        swap = 1;
+                    }
+                    if (swap) {
+                        FoundAudioTrack tmp = found_a[i];
+                        found_a[i] = found_a[j];
+                        found_a[j] = tmp;
+                    }
+                }
+            }
+
+            for (int i = 0; i < found_a_count; i++) {
+                s_avail_audio_tracks[i] = found_a[i].opt;
+            }
+            s_avail_audio_count = found_a_count;
+
+            /* Si el usuario eligio una pista especifica, buscar coincidencia exacta por id o por lang */
+            if (s_preferred_audio_id[0] != '\0') {
+                int match_idx = -1;
+                for (int i = 0; i < found_a_count; i++) {
+                    if (strcmp(found_a[i].opt.id, s_preferred_audio_id) == 0) {
+                        match_idx = i;
+                        break;
+                    }
+                }
+                if (match_idx < 0) {
+                    for (int i = 0; i < found_a_count; i++) {
+                        if (found_a[i].opt.lang[0] != '\0' &&
+                            strcmp(found_a[i].opt.lang, s_preferred_audio_id) == 0) {
+                            match_idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (match_idx >= 0) {
+                    snprintf(best_aud_url, sizeof(best_aud_url), "%s", found_a[match_idx].uri);
+                    snprintf(best_aud_id, sizeof(best_aud_id), "%s", found_a[match_idx].opt.id);
+                    snprintf(best_aud_label, sizeof(best_aud_label), "%s", found_a[match_idx].opt.label);
+                }
+            }
+        }
+        free(found_a);
+
         if (best_aud_url[0] != '\0') {
             snprintf(out_vid_url, vid_sz, "%s", best_dual_url);
             snprintf(out_aud_url, aud_sz, "%s", best_aud_url);
+            snprintf(s_active_audio_id, sizeof(s_active_audio_id), "%s", best_aud_id);
+            snprintf(s_active_audio_label, sizeof(s_active_audio_label), "%s", best_aud_label);
+            vt_log(VT_LOG_INFO, "[HTTP-HLS] Pistas de audio: %d disponibles | activa='%s'",
+                   (int)s_avail_audio_count,
+                   s_active_audio_label[0] ? s_active_audio_label : "Original");
             if (out_is_dual) *out_is_dual = 1;
             if (out_w) *out_w = best_dual_w;
             if (out_h) *out_h = best_dual_h;

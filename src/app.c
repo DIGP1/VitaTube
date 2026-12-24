@@ -5,6 +5,7 @@
 #include <psp2/kernel/processmgr.h>
 #include "app.h"
 #include "log.h"
+#include "i18n.h"
 #include "home.h"
 #include "http.h"
 #include "youtube.h"
@@ -33,6 +34,7 @@ void app_init(void)
         vt_log(VT_LOG_ERROR, "[HTTP] Fallo al inicializar: %d", http_result);
     }
 
+    i18n_init();
     audio_init();
     video_player_init();
     history_init();

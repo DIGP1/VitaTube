@@ -13,11 +13,12 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroo
 
 set(VITA_APP_NAME "VitaTube")
 set(VITA_TITLEID "VTTB00001")
-set(VITA_VERSION "02.30")
+set(VITA_VERSION "02.40")
 
 add_executable(${PROJECT_NAME}
     src/main.c
     src/log.c
+    src/i18n.c
     src/app.c
     src/audio.c
     src/auth/auth.c
@@ -80,6 +81,7 @@ target_link_libraries(${PROJECT_NAME}
     SceCodecEngine_stub
     SceGxm_stub
     SceAppMgr_stub
+    SceAppUtil_stub
     ScePgf_stub
     SceCommonDialog_stub
     SceDisplay_stub
