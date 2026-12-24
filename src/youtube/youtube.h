@@ -13,7 +13,8 @@ typedef struct YoutubeVideo {
     char published[48];
     unsigned int duration;
     unsigned long views;
-    int is_live;
+    unsigned short is_live;
+    unsigned short is_channel;
 } YoutubeVideo;
 
 typedef struct YoutubeComment {

@@ -1027,6 +1027,19 @@ int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
     char url[128];
 
     if (!video || !video->id[0] || !buffer || size < 16) return -1;
+
+    /* Canales en resultados de busqueda: descargar avatar directamente desde thumbnail URL */
+    if (video->is_channel && video->thumbnail[0] != '\0') {
+        int cbytes = http_get_binary(video->thumbnail, buffer, size);
+        const unsigned char *cb = (const unsigned char *)buffer;
+        if (cbytes >= 64 &&
+            ((cb[0] == 0xFF && cb[1] == 0xD8) ||
+             (cb[0] == 0x89 && cb[1] == 0x50 && cb[2] == 0x4E && cb[3] == 0x47))) {
+            return cbytes;
+        }
+        return -1;
+    }
+
     /* Usar mqdefault.jpg (320x180, ~8 KB, 16:9 sin barras negras) para carga ultrarrapida y minimo consumo de VRAM */
     if (snprintf(url, sizeof(url),
                  "https://i.ytimg.com/vi/%s/mqdefault.jpg", video->id) < 0) {

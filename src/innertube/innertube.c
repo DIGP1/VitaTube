@@ -1956,6 +1956,137 @@ InnerTubeStatus innertube_browse(AuthSession *session,
 static YoutubeVideo s_cached_search_shorts[24];
 static unsigned int s_cached_search_shorts_count = 0;
 
+static void pick_best_source_url(json_t *arr, int max_preferred_w, char *out, size_t out_sz, int upgrade_avatar);
+
+static void walk_search_channels(json_t *node, int depth,
+                                 YoutubeVideo *out_channels, unsigned int cap, unsigned int *count)
+{
+    if (!node || depth > 22 || !out_channels || !count || *count >= cap) return;
+
+    if (json_is_object(node)) {
+        /* 1. channelRenderer (resultados de busqueda WEB) */
+        json_t *cr = json_object_get(node, "channelRenderer");
+        if (json_is_object(cr)) {
+            const char *cid = json_string_value(json_object_get(cr, "channelId"));
+            if (cid && strncmp(cid, "UC", 2) == 0 && !video_already_added(out_channels, *count, cid)) {
+                YoutubeVideo ch;
+                memset(&ch, 0, sizeof(ch));
+                ch.is_channel = 1;
+                snprintf(ch.id, sizeof(ch.id), "%s", cid);
+
+                const char *title = extract_text_obj(json_object_get(cr, "title"));
+                snprintf(ch.title, sizeof(ch.title), "%s", (title && title[0]) ? title : "Canal");
+
+                const char *sub_txt = extract_text_obj(json_object_get(cr, "subscriberCountText"));
+                const char *vid_txt = extract_text_obj(json_object_get(cr, "videoCountText"));
+                if (sub_txt && sub_txt[0] == '@') {
+                    snprintf(ch.channel, sizeof(ch.channel), "%s", sub_txt);
+                    if (vid_txt && vid_txt[0]) {
+                        snprintf(ch.published, sizeof(ch.published), "%s", vid_txt);
+                    }
+                } else {
+                    if (sub_txt && sub_txt[0]) {
+                        snprintf(ch.published, sizeof(ch.published), "%s", sub_txt);
+                    }
+                    json_t *nav = json_object_get(cr, "navigationEndpoint");
+                    json_t *bep = json_is_object(nav) ? json_object_get(nav, "browseEndpoint") : NULL;
+                    const char *cbu = json_is_object(bep) ? json_string_value(json_object_get(bep, "canonicalBaseUrl")) : NULL;
+                    if (cbu && cbu[0]) {
+                        const char *h = (cbu[0] == '/') ? (cbu + 1) : cbu;
+                        if (h[0] == '@') snprintf(ch.channel, sizeof(ch.channel), "%s", h);
+                    }
+                }
+
+                json_t *th = json_object_get(cr, "thumbnail");
+                if (json_is_object(th)) {
+                    pick_best_source_url(json_object_get(th, "thumbnails"), 240,
+                                         ch.thumbnail, sizeof(ch.thumbnail), 1);
+                }
+                out_channels[(*count)++] = ch;
+            }
+            return;
+        }
+
+        /* 2. tileRenderer de tipo canal (resultados de busqueda TVHTML5) */
+        json_t *tr = json_object_get(node, "tileRenderer");
+        if (json_is_object(tr)) {
+            const char *ctype = json_string_value(json_object_get(tr, "contentType"));
+            json_t *sel = json_object_get(tr, "onSelectCommand");
+            json_t *bep = json_is_object(sel) ? json_object_get(sel, "browseEndpoint") : NULL;
+            const char *bid = json_is_object(bep) ? json_string_value(json_object_get(bep, "browseId")) : NULL;
+            int is_ch_tile = (ctype && strstr(ctype, "CHANNEL") != NULL) ||
+                             (bid && strncmp(bid, "UC", 2) == 0);
+            if (is_ch_tile && bid && strncmp(bid, "UC", 2) == 0 &&
+                !video_already_added(out_channels, *count, bid)) {
+                YoutubeVideo ch;
+                memset(&ch, 0, sizeof(ch));
+                ch.is_channel = 1;
+                snprintf(ch.id, sizeof(ch.id), "%s", bid);
+
+                json_t *meta = json_object_get(tr, "metadata");
+                json_t *tmr = json_is_object(meta) ? json_object_get(meta, "tileMetadataRenderer") : NULL;
+                if (json_is_object(tmr)) {
+                    const char *t = extract_text_obj(json_object_get(tmr, "title"));
+                    if (t && t[0]) snprintf(ch.title, sizeof(ch.title), "%s", t);
+                    json_t *lines = json_object_get(tmr, "lines");
+                    if (json_is_array(lines)) {
+                        size_t li;
+                        json_t *lobj;
+                        json_array_foreach(lines, li, lobj) {
+                            json_t *lr = json_is_object(lobj) ? json_object_get(lobj, "lineRenderer") : NULL;
+                            json_t *items = json_is_object(lr) ? json_object_get(lr, "items") : NULL;
+                            if (!json_is_array(items)) continue;
+                            size_t ii;
+                            json_t *it;
+                            json_array_foreach(items, ii, it) {
+                                json_t *lir = json_is_object(it) ? json_object_get(it, "lineItemRenderer") : NULL;
+                                const char *txt = json_is_object(lir) ? extract_text_obj(json_object_get(lir, "text")) : NULL;
+                                if (!txt || !txt[0]) continue;
+                                if (txt[0] == '@' && ch.channel[0] == '\0') {
+                                    snprintf(ch.channel, sizeof(ch.channel), "%s", txt);
+                                } else if (ch.published[0] == '\0' &&
+                                           (strstr(txt, "suscriptor") || strstr(txt, "subscriber") ||
+                                            strstr(txt, "Suscriptor"))) {
+                                    snprintf(ch.published, sizeof(ch.published), "%s", txt);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ch.title[0] == '\0') snprintf(ch.title, sizeof(ch.title), "Canal");
+
+                json_t *hdr = json_object_get(tr, "header");
+                json_t *thr = json_is_object(hdr) ? json_object_get(hdr, "tileHeaderRenderer") : NULL;
+                json_t *th = json_is_object(thr) ? json_object_get(thr, "thumbnail") : NULL;
+                if (json_is_object(th)) {
+                    pick_best_source_url(json_object_get(th, "thumbnails"), 240,
+                                         ch.thumbnail, sizeof(ch.thumbnail), 1);
+                }
+                out_channels[(*count)++] = ch;
+            }
+            return;
+        }
+
+        const char *k;
+        json_t *v;
+        json_object_foreach(node, k, v) {
+            if (*count >= cap) break;
+            if (strcmp(k, "responseContext") == 0 || strcmp(k, "trackingParams") == 0 ||
+                strcmp(k, "frameworkUpdates") == 0 || strcmp(k, "topbar") == 0) {
+                continue;
+            }
+            walk_search_channels(v, depth + 1, out_channels, cap, count);
+        }
+    } else if (json_is_array(node)) {
+        size_t i;
+        json_t *v;
+        json_array_foreach(node, i, v) {
+            if (*count >= cap) break;
+            walk_search_channels(v, depth + 1, out_channels, cap, count);
+        }
+    }
+}
+
 InnerTubeStatus innertube_search(AuthSession *session,
                                  InnerTubeClientType client_type,
                                  const char *query,
@@ -1980,28 +2111,49 @@ InnerTubeStatus innertube_search(AuthSession *session,
         return st;
     }
 
+    YoutubeVideo found_channels[3];
+    unsigned int ch_count = 0;
+    YoutubeVideo *vid_tmp = (YoutubeVideo *)calloc(capacity, sizeof(YoutubeVideo));
+    unsigned int vid_count = 0;
+
     json_t *root = (json_t *)raw_root;
-    walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+    walk_search_channels(root, 0, found_channels, 3, &ch_count);
+    walk_innertube_json(root, 0, 0, vid_tmp ? vid_tmp : out_videos, capacity, vid_tmp ? &vid_count : out_count);
     walk_innertube_json(root, 0, 1, s_cached_search_shorts, 24, &s_cached_search_shorts_count);
     /* Liberar inmediatamente toda la memoria del arbol JSON */
     json_decref(root);
 
-    /* Si usamos IT_CLIENT_TV y no devolvio la fila de Shorts, complementar con WEB */
-    if (client_type == IT_CLIENT_TV && s_cached_search_shorts_count < 5) {
+    /* Si usamos IT_CLIENT_TV y faltan Shorts o canales (@handle/suscriptores), complementar con WEB */
+    if (client_type == IT_CLIENT_TV && (s_cached_search_shorts_count < 5 || ch_count == 0)) {
         raw_root = NULL;
         if (innertube_post_endpoint("search", session, IT_CLIENT_WEB, hl, gl,
                                     NULL, query, NULL, &raw_root) == IT_OK && raw_root) {
             root = (json_t *)raw_root;
-            if (*out_count < 6) {
-                walk_innertube_json(root, 0, 0, out_videos, capacity, out_count);
+            if (ch_count < 3) {
+                walk_search_channels(root, 0, found_channels, 3, &ch_count);
+            }
+            if ((vid_tmp ? vid_count : *out_count) < 6) {
+                walk_innertube_json(root, 0, 0, vid_tmp ? vid_tmp : out_videos, capacity,
+                                    vid_tmp ? &vid_count : out_count);
             }
             walk_innertube_json(root, 0, 1, s_cached_search_shorts, 24, &s_cached_search_shorts_count);
             json_decref(root);
         }
     }
 
-    vt_log(VT_LOG_INFO, "[InnerTube] Busqueda '%s' extrajo %u videos y %u shorts",
-           query, *out_count, s_cached_search_shorts_count);
+    if (vid_tmp) {
+        /* Colocar los canales encontrados primero en los resultados (estilo YouTube TV), seguidos de los videos */
+        for (unsigned int i = 0; i < ch_count && *out_count < capacity; i++) {
+            out_videos[(*out_count)++] = found_channels[i];
+        }
+        for (unsigned int i = 0; i < vid_count && *out_count < capacity; i++) {
+            out_videos[(*out_count)++] = vid_tmp[i];
+        }
+        free(vid_tmp);
+    }
+
+    vt_log(VT_LOG_INFO, "[InnerTube] Busqueda '%s' extrajo %u canales, %u items totales y %u shorts",
+           query, ch_count, *out_count, s_cached_search_shorts_count);
     return IT_OK;
 }
 
