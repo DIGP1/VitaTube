@@ -106,6 +106,7 @@ typedef struct VtsHandle {
 } VtsHandle;
 
 static SceUID s_io_mutex = -1;
+static int s_keep_paused_on_reload = 0;
 
 static void set_player_error(const char *msg)
 {
@@ -389,12 +390,12 @@ static int ensure_mpv_initialized(void)
         mpv_set_option_string(s_mpv, "osd-level", "0");
         mpv_set_option_string(s_mpv, "osd-bar", "no");
         mpv_set_option_string(s_mpv, "sub", "no");
-        /* Cache acotado en RAM (vts:// ya cachea en disco) para evitar OOM al hacer seek */
+        /* Cache amplio en RAM (12 MiB adelante + 12 MiB atras) para retrocesos fluidos sin recargar */
         mpv_set_option_string(s_mpv, "cache", "yes");
-        mpv_set_option_string(s_mpv, "demuxer-max-bytes", "8MiB");
-        mpv_set_option_string(s_mpv, "demuxer-max-back-bytes", "2MiB");
-        mpv_set_option_string(s_mpv, "cache-secs", "60");
-        mpv_set_option_string(s_mpv, "demuxer-readahead-secs", "10");
+        mpv_set_option_string(s_mpv, "demuxer-max-bytes", "12MiB");
+        mpv_set_option_string(s_mpv, "demuxer-max-back-bytes", "12MiB");
+        mpv_set_option_string(s_mpv, "cache-secs", "120");
+        mpv_set_option_string(s_mpv, "demuxer-readahead-secs", "12");
         mpv_set_option_string(s_mpv, "video-reversal-buffer", "0");
         mpv_set_option_string(s_mpv, "audio-reversal-buffer", "0");
         mpv_set_option_string(s_mpv, "hr-seek", "no");
@@ -581,6 +582,7 @@ int video_player_open_av(const char *video_url, const char *audio_url)
     s_obs_seeking = 0;
     s_obs_eof = 0;
     s_obs_paused = 0;
+    s_keep_paused_on_reload = 0;
     s_has_rendered_frame = 0;
     s_first_frame_logged = 0;
     s_file_loaded = 0;
@@ -694,6 +696,7 @@ void video_player_close(void)
     s_obs_seeking = 0;
     s_obs_eof = 0;
     s_obs_paused = 0;
+    s_keep_paused_on_reload = 0;
     s_obs_paused_for_cache = 0;
     s_obs_core_idle = 0;
     s_vts_waiting_buffer = 0;
@@ -713,9 +716,48 @@ void video_player_close(void)
     s_notice_timer = 0;
 }
 
+static void video_player_restart_from_buffer_ex(int keep_paused)
+{
+    if (!s_mpv || s_bytes_downloaded == 0) return;
+
+    vt_log(VT_LOG_INFO, "[VideoPlayer] Reiniciando reproduccion desde 0:00 (buffer=%u bytes paused=%d)...",
+           s_bytes_downloaded, keep_paused);
+
+    s_current_time_ms = 0;
+    s_has_queued_seek = 0;
+    s_seek_debounce_frames = 0;
+    s_obs_seeking = 0;
+    s_obs_eof = 0;
+    s_obs_paused = keep_paused ? 1 : 0;
+    s_obs_paused_for_cache = 0;
+    s_obs_core_idle = 0;
+    s_vts_waiting_buffer = 0;
+    s_vts_read_pos = 0;
+    s_frames_without_render = 0;
+    s_seek_grace_frames = 35;
+    s_keep_paused_on_reload = keep_paused ? 1 : 0;
+
+    int pause_flag = keep_paused ? 1 : 0;
+    mpv_set_property_string(s_mpv, "pause", keep_paused ? "yes" : "no");
+    mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
+    set_mpv_external_audio(s_has_separate_audio && s_audio_bytes_downloaded > 0);
+
+    const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
+    if (mpv_command(s_mpv, cmd) >= 0) {
+        s_status = keep_paused ? VPLAYER_PAUSED : VPLAYER_PLAYING;
+        s_stage = keep_paused ? PLAYER_STAGE_PAUSED : PLAYER_STAGE_PLAYING;
+    }
+}
+
 void video_player_play(void)
 {
     if (s_mpv && (s_stage == PLAYER_STAGE_PLAYING || s_stage == PLAYER_STAGE_PAUSED)) {
+        if (s_has_queued_seek) {
+            /* Aplicar inmediatamente cualquier seek pendiente antes de reanudar */
+            s_seek_debounce_frames = 0;
+        }
+        s_keep_paused_on_reload = 0;
+        s_obs_paused = 0;
         int pause_flag = 0;
         mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
         s_status = VPLAYER_PLAYING;
@@ -860,34 +902,7 @@ void video_player_set_video_id(const char *video_id)
 
 void video_player_restart_from_buffer(void)
 {
-    if (!s_mpv || s_bytes_downloaded == 0) return;
-
-    vt_log(VT_LOG_INFO, "[VideoPlayer] Reiniciando reproduccion desde buffer local (%u bytes)...",
-           s_bytes_downloaded);
-
-    s_current_time_ms = 0;
-    s_has_queued_seek = 0;
-    s_seek_debounce_frames = 0;
-    s_obs_seeking = 0;
-    s_obs_eof = 0;
-    s_obs_paused = 0;
-    s_obs_paused_for_cache = 0;
-    s_obs_core_idle = 0;
-    s_vts_waiting_buffer = 0;
-    s_vts_read_pos = 0;
-    s_frames_without_render = 0;
-    s_seek_grace_frames = 25;
-
-    int pause_flag = 0;
-    mpv_set_property_string(s_mpv, "pause", "no");
-    mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
-    set_mpv_external_audio(s_has_separate_audio && s_audio_bytes_downloaded > 0);
-
-    const char *cmd[] = {"loadfile", "vts://stream", "replace", NULL};
-    if (mpv_command(s_mpv, cmd) >= 0) {
-        s_status = VPLAYER_PLAYING;
-        s_stage = PLAYER_STAGE_PLAYING;
-    }
+    video_player_restart_from_buffer_ex(0);
 }
 
 VideoPlayerStatus video_player_get_status(void)
@@ -1075,15 +1090,16 @@ void video_player_update(void)
                 if (hw_cur) mpv_free(hw_cur);
                 if (vcodec) mpv_free(vcodec);
                 log_mem_stats("file_loaded");
-                int pause_flag = 0;
-                mpv_set_property_string(s_mpv, "pause", "no");
+                int pause_flag = s_keep_paused_on_reload ? 1 : 0;
+                mpv_set_property_string(s_mpv, "pause", pause_flag ? "yes" : "no");
                 mpv_set_property_async(s_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause_flag);
                 s_file_loaded = 1;
                 s_obs_eof = 0;
                 s_obs_seeking = 0;
-                s_obs_paused = 0;
-                s_stage = PLAYER_STAGE_PLAYING;
-                s_status = VPLAYER_PLAYING;
+                s_obs_paused = pause_flag;
+                s_stage = pause_flag ? PLAYER_STAGE_PAUSED : PLAYER_STAGE_PLAYING;
+                s_status = pause_flag ? VPLAYER_PAUSED : VPLAYER_PLAYING;
+                s_keep_paused_on_reload = 0;
                 s_pending_seek_ms = 0;
                 break;
             }
@@ -1152,18 +1168,26 @@ void video_player_update(void)
             uint64_t target_ms = s_queued_seek_ms;
             s_has_queued_seek = 0;
 
-            char pos_str[32];
-            snprintf(pos_str, sizeof(pos_str), "%llu.%03u",
-                     (unsigned long long)(target_ms / 1000), (unsigned int)(target_ms % 1000));
-            const char *cmd[] = {"seek", pos_str, "absolute+keyframes", NULL};
-            int r = mpv_command_async(s_mpv, 0, cmd);
-            if (r < 0) {
-                vt_log(VT_LOG_WARN, "[VideoPlayer] Error al enviar seek (%s): %s",
-                       pos_str, mpv_error_string(r));
+            /* En streams vts:// progresivos (HLS MPEG-TS), buscar exactamente a 0:00 puede fallar
+             * porque el primer keyframe tiene PTS > 0 o el cache trasero ya descarto el inicio.
+             * Reabrir vts://stream desde el buffer local en disco siempre lleva a 0:00 al instante. */
+            if (target_ms <= 500 && s_bytes_downloaded > 0) {
+                int keep_paused = (s_status == VPLAYER_PAUSED) ? 1 : 0;
+                video_player_restart_from_buffer_ex(keep_paused);
             } else {
-                s_seek_grace_frames = 35;
-                vt_log(VT_LOG_INFO, "[VideoPlayer] Seek -> %s s", pos_str);
-                log_mem_stats("seek");
+                char pos_str[32];
+                snprintf(pos_str, sizeof(pos_str), "%llu.%03u",
+                         (unsigned long long)(target_ms / 1000), (unsigned int)(target_ms % 1000));
+                const char *cmd[] = {"seek", pos_str, "absolute", NULL};
+                int r = mpv_command_async(s_mpv, 0, cmd);
+                if (r < 0) {
+                    vt_log(VT_LOG_WARN, "[VideoPlayer] Error al enviar seek (%s): %s",
+                           pos_str, mpv_error_string(r));
+                } else {
+                    s_seek_grace_frames = 35;
+                    vt_log(VT_LOG_INFO, "[VideoPlayer] Seek -> %s s", pos_str);
+                    log_mem_stats("seek");
+                }
             }
         }
 
