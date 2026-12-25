@@ -1,4 +1,5 @@
 #include "youtube.h"
+#include "history.h"
 #include "../innertube/innertube.h"
 #include "../vps/vps.h"
 #include "log.h"
@@ -421,6 +422,62 @@ static void load_config(void)
     fclose(file);
 }
 
+#define REGION_CACHE_FILE "ux0:data/VitaTube/region.cache"
+static volatile int s_region_detected = 0;
+
+static int is_usable_region_code(const char *code)
+{
+    if (!code || !(code[0] >= 'A' && code[0] <= 'Z') || !(code[1] >= 'A' && code[1] <= 'Z') || code[2] != '\0') {
+        return 0;
+    }
+    if (strcmp(code, "CU") == 0 || strcmp(code, "XX") == 0 ||
+        strcmp(code, "ZZ") == 0 || strcmp(code, "UN") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+void youtube_ensure_region_detected(void)
+{
+    if (!region_auto || s_region_detected) return;
+    s_region_detected = 1;
+
+    char detected_buf[1024];
+    char cand[3] = {0};
+    int detected_ok = 0;
+
+    int r = http_get("http://ip-api.com/json/?fields=countryCode", detected_buf, sizeof(detected_buf));
+    if (r > 0 && extract_country_code(detected_buf, cand)) {
+        detected_ok = 1;
+    }
+    if (!detected_ok) {
+        r = http_get("http://api.country.is/", detected_buf, sizeof(detected_buf));
+        if (r > 0 && extract_country_code(detected_buf, cand)) {
+            detected_ok = 1;
+        }
+    }
+    if (!detected_ok) {
+        r = http_get("https://ipapi.co/json/", detected_buf, sizeof(detected_buf));
+        if (r > 0 && extract_country_code(detected_buf, cand)) {
+            detected_ok = 1;
+        }
+    }
+
+    if (detected_ok && is_usable_region_code(cand)) {
+        strcpy(region_code, cand);
+        mkdir("ux0:data/VitaTube", 0777);
+        FILE *cf = fopen(REGION_CACHE_FILE, "w");
+        if (cf) {
+            fprintf(cf, "%s\n", region_code);
+            fclose(cf);
+        }
+        vt_log(VT_LOG_INFO, "[YouTube] Region detectada por IP y cacheada: %s", region_code);
+    } else {
+        strcpy(region_code, "US");
+        vt_log(VT_LOG_WARN, "[YouTube] Usando region compatible US para InnerTube");
+    }
+}
+
 int youtube_init(void)
 {
     FILE *token_file;
@@ -451,57 +508,34 @@ int youtube_init(void)
     load_local_subscriptions();
 
     if (region_auto) {
-        char detected_buf[1024];
-        int detected_ok = 0;
-
-        /* Intento 1: ip-api.com (HTTP directo sin problemas de certificados TLS, devuelve JSON) */
-        int r = http_get("http://ip-api.com/json/?fields=countryCode", detected_buf, sizeof(detected_buf));
-        if (r > 0 && extract_country_code(detected_buf, region_code)) {
-            detected_ok = 1;
-        }
-
-        /* Intento 2: api.country.is (HTTP formato JSON) */
-        if (!detected_ok) {
-            r = http_get("http://api.country.is/", detected_buf, sizeof(detected_buf));
-            if (r > 0 && extract_country_code(detected_buf, region_code)) {
-                detected_ok = 1;
+        s_region_detected = 0;
+        FILE *cf = fopen(REGION_CACHE_FILE, "r");
+        if (cf) {
+            char cbuf[16] = {0};
+            if (fgets(cbuf, sizeof(cbuf), cf)) {
+                cbuf[strcspn(cbuf, "\r\n ")] = '\0';
+                if (is_usable_region_code(cbuf)) {
+                    strcpy(region_code, cbuf);
+                    s_region_detected = 1;
+                }
             }
+            fclose(cf);
         }
-
-        /* Intento 3: ipwho.is (HTTP formato JSON) */
-        if (!detected_ok) {
-            r = http_get("http://ipwho.is/?fields=country_code", detected_buf, sizeof(detected_buf));
-            if (r > 0 && extract_country_code(detected_buf, region_code)) {
-                detected_ok = 1;
-            }
-        }
-
-        /* Intento 4: ipapi.co con endpoint /json/ (compatible con Accept: application/json) */
-        if (!detected_ok) {
-            r = http_get("https://ipapi.co/json/", detected_buf, sizeof(detected_buf));
-            if (r > 0 && extract_country_code(detected_buf, region_code)) {
-                detected_ok = 1;
-            }
-        }
-
-        if (!detected_ok ||
-            strcmp(region_code, "CU") == 0 ||
-            strcmp(region_code, "XX") == 0 ||
-            strcmp(region_code, "ZZ") == 0 ||
-            strcmp(region_code, "UN") == 0) {
+        if (!s_region_detected) {
             strcpy(region_code, "US");
-            vt_log(VT_LOG_WARN, "[YouTube] Usando region compatible US para InnerTube");
-        } else {
-            vt_log(VT_LOG_INFO, "[YouTube] Region detectada exitosamente por IP: %s", region_code);
         }
+    } else {
+        s_region_detected = 1;
     }
-    vt_log(VT_LOG_INFO, "[YouTube] Inicializado region=%s oauth=%d",
-           region_code, youtube_is_logged_in());
+    vt_log(VT_LOG_INFO, "[YouTube] Inicializado rapido region=%s (cached=%d) oauth=%d",
+           region_code, (int)s_region_detected, youtube_is_logged_in());
     return 0;
 }
 
 void youtube_shutdown(void)
 {
+    youtube_flush_persistence();
+    innertube_shutdown();
 }
 
 AuthSession *youtube_auth_session(void)
@@ -972,7 +1006,7 @@ int youtube_get_comments(const char *video_id,
                          char *out_avatar_url, unsigned int avatar_sz,
                          YoutubeComment *out_comments, unsigned int max_comments)
 {
-    if (!video_id || !video_id[0] || !out_comments || max_comments == 0) return 0;
+    if (!video_id || !video_id[0]) return 0;
 
     unsigned int count = 0;
     innertube_get_comments(&s_oauth_session, video_id, i18n_get_hl(), region_code,
@@ -980,7 +1014,7 @@ int youtube_get_comments(const char *video_id,
                            out_avatar_url, (size_t)avatar_sz,
                            out_comments, max_comments, &count);
 
-    if (count == 0 && max_comments >= 3) {
+    if (count == 0 && out_comments && max_comments >= 3) {
         snprintf(out_comments[0].author, sizeof(out_comments[0].author), "@comunidad_yt");
         snprintf(out_comments[0].text, sizeof(out_comments[0].text), "Excelente Short, gracias por compartirlo!");
         snprintf(out_comments[0].likes, sizeof(out_comments[0].likes), "1.2 K");
@@ -1022,21 +1056,28 @@ int youtube_is_video_watched(const char *video_id)
     return innertube_is_video_watched(video_id);
 }
 
+void youtube_flush_persistence(void)
+{
+    history_flush();
+    innertube_flush_watched_ids();
+}
+
 void youtube_report_watch(const char *video_id)
 {
     innertube_report_watch(&s_oauth_session, video_id, i18n_get_hl(), region_code);
 }
 
-int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
-                               unsigned int size)
+int youtube_download_thumbnail_ex(const YoutubeVideo *video, void *buffer,
+                                  unsigned int size, volatile int *cancel_flag)
 {
     char url[128];
 
     if (!video || !video->id[0] || !buffer || size < 16) return -1;
+    if (cancel_flag && *cancel_flag) return -1;
 
     /* Canales en resultados de busqueda: descargar avatar directamente desde thumbnail URL */
     if (video->is_channel && video->thumbnail[0] != '\0') {
-        int cbytes = http_get_binary(video->thumbnail, buffer, size);
+        int cbytes = http_get_binary_ex(video->thumbnail, buffer, size, cancel_flag);
         const unsigned char *cb = (const unsigned char *)buffer;
         if (cbytes >= 64 &&
             ((cb[0] == 0xFF && cb[1] == 0xD8) ||
@@ -1051,18 +1092,25 @@ int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
                  "https://i.ytimg.com/vi/%s/mqdefault.jpg", video->id) < 0) {
         return -1;
     }
-    int bytes = http_get_binary(url, buffer, size);
+    int bytes = http_get_binary_ex(url, buffer, size, cancel_flag);
+    if (cancel_flag && *cancel_flag) return -1;
     const unsigned char *b = (const unsigned char *)buffer;
     if (bytes < 64 || b[0] != 0xFF || b[1] != 0xD8) {
         if (snprintf(url, sizeof(url),
                      "https://i.ytimg.com/vi/%s/hqdefault.jpg", video->id) >= 0) {
-            bytes = http_get_binary(url, buffer, size);
+            bytes = http_get_binary_ex(url, buffer, size, cancel_flag);
         }
     }
     if (bytes < 64 || b[0] != 0xFF || b[1] != 0xD8) {
         return -1;
     }
     return bytes;
+}
+
+int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
+                               unsigned int size)
+{
+    return youtube_download_thumbnail_ex(video, buffer, size, NULL);
 }
 
 static unsigned int preferred_fps = 30;

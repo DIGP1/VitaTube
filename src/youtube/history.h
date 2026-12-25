@@ -7,6 +7,7 @@
 
 int history_init(void);
 void history_shutdown(void);
+void history_flush(void);
 int history_add(const YoutubeVideo *video);
 unsigned int history_count(void);
 const YoutubeVideo *history_get(unsigned int index);

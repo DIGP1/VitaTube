@@ -1,5 +1,6 @@
 #include "history.h"
 #include "log.h"
+#include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,19 @@
 
 static YoutubeVideo history_videos[HISTORY_MAX];
 static unsigned int history_total = 0;
+static volatile int s_history_dirty = 0;
+static SceUID s_history_mtx = -1;
+static SceUID s_history_io_mtx = -1;
+
+static void history_ensure_mutexes(void)
+{
+    if (s_history_mtx < 0) {
+        s_history_mtx = sceKernelCreateMutex("VtHistMtx", 0, 0, NULL);
+    }
+    if (s_history_io_mtx < 0) {
+        s_history_io_mtx = sceKernelCreateMutex("VtHistIoMtx", 0, 0, NULL);
+    }
+}
 
 static int is_valid_history_video_id(const char *id)
 {
@@ -30,18 +44,54 @@ static int is_valid_history_video_id(const char *id)
     return 1;
 }
 
-static void history_save_file(void)
+static void history_write_snapshot(const YoutubeVideo *items, unsigned int total)
 {
     mkdir("ux0:data/VitaTube", 0777);
     FILE *file = fopen(HISTORY_FILE, "wb");
     if (!file) return;
 
     fwrite(HISTORY_MAGIC, 1, 4, file);
-    fwrite(&history_total, sizeof(unsigned int), 1, file);
-    if (history_total > 0) {
-        fwrite(history_videos, sizeof(YoutubeVideo), history_total, file);
+    fwrite(&total, sizeof(unsigned int), 1, file);
+    if (total > 0 && items) {
+        fwrite(items, sizeof(YoutubeVideo), total, file);
     }
     fclose(file);
+}
+
+static void history_save_file(void)
+{
+    history_write_snapshot(history_videos, history_total);
+}
+
+void history_flush(void)
+{
+    if (!s_history_dirty) return;
+    history_ensure_mutexes();
+
+    if (s_history_io_mtx >= 0) sceKernelLockMutex(s_history_io_mtx, 1, NULL);
+    if (!s_history_dirty) {
+        if (s_history_io_mtx >= 0) sceKernelUnlockMutex(s_history_io_mtx, 1);
+        return;
+    }
+
+    YoutubeVideo *snap = (YoutubeVideo *)malloc(sizeof(YoutubeVideo) * HISTORY_MAX);
+    unsigned int snap_count = 0;
+
+    if (s_history_mtx >= 0) sceKernelLockMutex(s_history_mtx, 1, NULL);
+    s_history_dirty = 0;
+    snap_count = history_total;
+    if (snap && snap_count > 0) {
+        memcpy(snap, history_videos, sizeof(YoutubeVideo) * snap_count);
+    } else if (!snap) {
+        history_write_snapshot(history_videos, history_total);
+    }
+    if (s_history_mtx >= 0) sceKernelUnlockMutex(s_history_mtx, 1);
+
+    if (snap) {
+        history_write_snapshot(snap, snap_count);
+        free(snap);
+    }
+    if (s_history_io_mtx >= 0) sceKernelUnlockMutex(s_history_io_mtx, 1);
 }
 
 int history_init(void)
@@ -55,6 +105,8 @@ int history_init(void)
     int needs_resave = 0;
     FILE *file = fopen(HISTORY_FILE, "rb");
 
+    history_ensure_mutexes();
+    s_history_dirty = 0;
     history_total = 0;
     memset(history_videos, 0, sizeof(history_videos));
 
@@ -136,7 +188,15 @@ int history_init(void)
 
 void history_shutdown(void)
 {
-    history_save_file();
+    history_flush();
+    if (s_history_mtx >= 0) {
+        sceKernelDeleteMutex(s_history_mtx);
+        s_history_mtx = -1;
+    }
+    if (s_history_io_mtx >= 0) {
+        sceKernelDeleteMutex(s_history_io_mtx);
+        s_history_io_mtx = -1;
+    }
 }
 
 int history_add(const YoutubeVideo *video)
@@ -147,6 +207,9 @@ int history_add(const YoutubeVideo *video)
     if (!video || video->is_channel || !is_valid_history_video_id(video->id)) {
         return -1;
     }
+
+    history_ensure_mutexes();
+    if (s_history_mtx >= 0) sceKernelLockMutex(s_history_mtx, 1, NULL);
 
     for (i = 0; i < history_total; ++i) {
         if (strcmp(history_videos[i].id, video->id) == 0) {
@@ -174,8 +237,11 @@ int history_add(const YoutubeVideo *video)
         }
     }
 
-    history_save_file();
-    vt_log(VT_LOG_INFO, "[Historial] Agregado video id=%s total=%u", video->id, history_total);
+    s_history_dirty = 1;
+    unsigned int cur_total = history_total;
+    if (s_history_mtx >= 0) sceKernelUnlockMutex(s_history_mtx, 1);
+
+    vt_log(VT_LOG_INFO, "[Historial] Agregado en RAM id=%s total=%u (flush diferido)", video->id, cur_total);
     return 0;
 }
 
@@ -194,9 +260,15 @@ const YoutubeVideo *history_get(unsigned int index)
 
 void history_clear(void)
 {
+    history_ensure_mutexes();
+    if (s_history_io_mtx >= 0) sceKernelLockMutex(s_history_io_mtx, 1, NULL);
+    if (s_history_mtx >= 0) sceKernelLockMutex(s_history_mtx, 1, NULL);
     history_total = 0;
+    s_history_dirty = 0;
     memset(history_videos, 0, sizeof(history_videos));
+    if (s_history_mtx >= 0) sceKernelUnlockMutex(s_history_mtx, 1);
     remove(HISTORY_FILE);
-    history_save_file();
+    history_write_snapshot(NULL, 0);
+    if (s_history_io_mtx >= 0) sceKernelUnlockMutex(s_history_io_mtx, 1);
     vt_log(VT_LOG_INFO, "[Historial] Historial vaciado");
 }

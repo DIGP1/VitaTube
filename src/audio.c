@@ -117,13 +117,23 @@ int audio_init(void)
 
     audio_thread_running = 1;
     audio_pending_sound = SOUND_NONE;
+    /* Fijar efectos de audio UI al Nucleo 1 con prioridad alta (156) para no competir con GXM (Nucleo 0) ni red (Nucleo 2) */
     audio_thread_id = sceKernelCreateThread("VitaTubeAudio",
                                             audio_worker_thread,
-                                            0x10000100,
+                                            156,
                                             32 * 1024,
                                             0,
-                                            0,
+                                            SCE_KERNEL_CPU_MASK_USER_1,
                                             NULL);
+    if (audio_thread_id < 0) {
+        audio_thread_id = sceKernelCreateThread("VitaTubeAudio",
+                                                audio_worker_thread,
+                                                156,
+                                                32 * 1024,
+                                                0,
+                                                0,
+                                                NULL);
+    }
     if (audio_thread_id >= 0) {
         sceKernelStartThread(audio_thread_id, 0, NULL);
     }

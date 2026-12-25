@@ -63,6 +63,7 @@ uint64_t video_player_get_duration(void);     // En milisegundos
 uint32_t video_player_get_buffered_bytes(void);
 int video_player_has_frame(void);
 int video_player_is_rebuffering(void);
+int video_player_is_download_complete(void);
 
 /**
  * Bucle de procesamiento por frame (debe llamarse en home_update())

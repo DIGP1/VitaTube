@@ -123,6 +123,7 @@ int youtube_get_channel_page(const char *channel_id, const char *channel_name,
                              YoutubeChannelPage *out_page);
 void youtube_mark_video_watched(const char *video_id);
 int youtube_is_video_watched(const char *video_id);
+void youtube_flush_persistence(void);
 void youtube_report_watch(const char *video_id);
 
 void youtube_clear_caption_tracks(void);
@@ -146,6 +147,9 @@ int youtube_parse_videos(const char *json, YoutubeVideo *videos,
                          unsigned int capacity);
 int youtube_download_thumbnail(const YoutubeVideo *video, void *buffer,
                                unsigned int size);
+int youtube_download_thumbnail_ex(const YoutubeVideo *video, void *buffer,
+                                  unsigned int size, volatile int *cancel_flag);
+void youtube_ensure_region_detected(void);
 const char *youtube_region(void);
 const char *youtube_username(void);
 unsigned int youtube_max_quality(void);

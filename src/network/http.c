@@ -22,15 +22,225 @@ static int http_ready;
 static int http_template;
 static SceUID s_http_mutex = -1;
 
+/* ============================================================================
+ * Infraestructura global libcurl: CURLSH (cache DNS + sesiones TLS compartidas)
+ * y pools persistentes Keep-Alive para API/sugerencias e imagenes/miniaturas.
+ * ============================================================================ */
+#define CURL_SHARE_MTX_COUNT 4
+#define CURL_IMG_POOL_SIZE   2
+#define CURL_API_POOL_SIZE   1
+#define CURL_CDN_POOL_SIZE   6
+
+typedef struct {
+    CURL *curl;
+    int in_use;
+} CurlPoolSlot;
+
+static CURLSH *s_curl_share = NULL;
+static SceUID s_curl_share_mtx[CURL_SHARE_MTX_COUNT] = { -1, -1, -1, -1 };
+
+static CurlPoolSlot s_img_curl_pool[CURL_IMG_POOL_SIZE];
+static SceUID s_img_pool_mtx = -1;
+
+static CurlPoolSlot s_api_curl_pool[CURL_API_POOL_SIZE];
+static SceUID s_api_pool_mtx = -1;
+
+static CurlPoolSlot s_cdn_curl_pool[CURL_CDN_POOL_SIZE];
+static SceUID s_cdn_pool_mtx = -1;
+
+static SceUID s_hls_manifest_cache_mtx = -1;
+static char s_cached_manifest_url[4096] = {0};
+static char *s_cached_manifest_body = NULL;
+static size_t s_cached_manifest_len = 0;
+static SceUInt64 s_cached_manifest_time_us = 0;
+
+static int curl_share_slot_for_data(curl_lock_data data)
+{
+    switch (data) {
+        case CURL_LOCK_DATA_DNS:         return 1;
+        case CURL_LOCK_DATA_SSL_SESSION: return 2;
+        case CURL_LOCK_DATA_COOKIE:      return 3;
+        default:                         return 0;
+    }
+}
+
+static void curl_share_lock_cb(CURL *handle, curl_lock_data data,
+                               curl_lock_access access, void *userptr)
+{
+    (void)handle;
+    (void)access;
+    (void)userptr;
+    int slot = curl_share_slot_for_data(data);
+    if (s_curl_share_mtx[slot] >= 0) {
+        sceKernelLockMutex(s_curl_share_mtx[slot], 1, NULL);
+    }
+}
+
+static void curl_share_unlock_cb(CURL *handle, curl_lock_data data, void *userptr)
+{
+    (void)handle;
+    (void)userptr;
+    int slot = curl_share_slot_for_data(data);
+    if (s_curl_share_mtx[slot] >= 0) {
+        sceKernelUnlockMutex(s_curl_share_mtx[slot], 1);
+    }
+}
+
+static int curl_sockopt_rcvbuf_cb(void *clientp, curl_socket_t curlfd, curlsocktype purpose)
+{
+    (void)clientp;
+    if (purpose == CURLSOCKTYPE_IPCXN) {
+        /* 128 KB por socket: duplica ventana TCP (BDP ~1.7 MB/s para 720p60 live) usando <640 KB de net_memory */
+        int rcvbuf = 128 * 1024;
+        setsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    }
+    return CURL_SOCKOPT_OK;
+}
+
+void http_apply_curl_fast_opts(void *curl_handle)
+{
+    CURL *curl = (CURL *)curl_handle;
+    if (!curl) return;
+    if (s_curl_share) {
+        curl_easy_setopt(curl, CURLOPT_SHARE, s_curl_share);
+    }
+    /* Limitar a 1 socket Keep-Alive por handle para no acumular decenas de sesiones TLS
+     * hacia distintos nodos rr*.googlevideo.com ni agotar sceSsl / sceNet (curl=27). */
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 1L);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, curl_sockopt_rcvbuf_cb);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTDATA, NULL);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
+    curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+}
+
+void http_invalidate_hls_manifest_cache(void)
+{
+    if (s_hls_manifest_cache_mtx >= 0) {
+        sceKernelLockMutex(s_hls_manifest_cache_mtx, 1, NULL);
+    }
+    s_cached_manifest_url[0] = '\0';
+    s_cached_manifest_len = 0;
+    s_cached_manifest_time_us = 0;
+    if (s_hls_manifest_cache_mtx >= 0) {
+        sceKernelUnlockMutex(s_hls_manifest_cache_mtx, 1);
+    }
+}
+
+static CURL *curl_pool_acquire(CurlPoolSlot *pool, int pool_sz, SceUID mtx, int *out_slot)
+{
+    if (out_slot) *out_slot = -1;
+    if (mtx >= 0) sceKernelLockMutex(mtx, 1, NULL);
+    for (int i = 0; i < pool_sz; i++) {
+        if (!pool[i].in_use) {
+            if (!pool[i].curl) {
+                pool[i].curl = curl_easy_init();
+            }
+            if (pool[i].curl) {
+                pool[i].in_use = 1;
+                if (out_slot) *out_slot = i;
+                CURL *c = pool[i].curl;
+                if (mtx >= 0) sceKernelUnlockMutex(mtx, 1);
+                curl_easy_reset(c);
+                http_apply_curl_fast_opts(c);
+                return c;
+            }
+        }
+    }
+    if (mtx >= 0) sceKernelUnlockMutex(mtx, 1);
+
+    CURL *fallback = curl_easy_init();
+    if (fallback) {
+        http_apply_curl_fast_opts(fallback);
+    }
+    return fallback;
+}
+
+static void curl_pool_drain_idle(CurlPoolSlot *pool, int pool_sz, SceUID mtx)
+{
+    if (mtx >= 0) sceKernelLockMutex(mtx, 1, NULL);
+    for (int i = 0; i < pool_sz; i++) {
+        if (!pool[i].in_use && pool[i].curl) {
+            curl_easy_cleanup(pool[i].curl);
+            pool[i].curl = NULL;
+        }
+    }
+    if (mtx >= 0) sceKernelUnlockMutex(mtx, 1);
+}
+
+static void http_reclaim_idle_curl_sockets(void)
+{
+    curl_pool_drain_idle(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx);
+    curl_pool_drain_idle(s_img_curl_pool, CURL_IMG_POOL_SIZE, s_img_pool_mtx);
+    curl_pool_drain_idle(s_api_curl_pool, CURL_API_POOL_SIZE, s_api_pool_mtx);
+}
+
+static void curl_pool_release_ex(CurlPoolSlot *pool, int pool_sz, SceUID mtx,
+                                 CURL *curl, int slot, int destroy_handle)
+{
+    if (!curl) return;
+    if (slot >= 0 && slot < pool_sz) {
+        if (destroy_handle) {
+            curl_easy_cleanup(curl);
+            if (mtx >= 0) sceKernelLockMutex(mtx, 1, NULL);
+            pool[slot].curl = NULL;
+            pool[slot].in_use = 0;
+            if (mtx >= 0) sceKernelUnlockMutex(mtx, 1);
+            return;
+        }
+        /* Limpiar punteros a buffers locales preservando el socket Keep-Alive */
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
+        if (mtx >= 0) sceKernelLockMutex(mtx, 1, NULL);
+        pool[slot].in_use = 0;
+        if (mtx >= 0) sceKernelUnlockMutex(mtx, 1);
+    } else {
+        curl_easy_cleanup(curl);
+    }
+}
+
+static void curl_pool_release(CurlPoolSlot *pool, int pool_sz, SceUID mtx, CURL *curl, int slot)
+{
+    curl_pool_release_ex(pool, pool_sz, mtx, curl, slot, 0);
+}
+
 int http_init(void)
 {
     SceNetInitParam net_param;
-    /* 4 MB para sceNet: amplio margen para ventanas TCP, cambios rapidos de calidad y watchtime */
-    static unsigned char net_memory[4 * 1024 * 1024];
+    /* 8 MB para sceNet + 4 MB para sceSsl: evita CURLE_OUT_OF_MEMORY (curl=27) con conexiones TLS concurrentes */
+    static unsigned char net_memory[8 * 1024 * 1024];
 
     if (s_http_mutex < 0) {
         s_http_mutex = sceKernelCreateMutex("VitaTubeHttpMutex", 0, 0, NULL);
     }
+    for (int i = 0; i < CURL_SHARE_MTX_COUNT; i++) {
+        if (s_curl_share_mtx[i] < 0) {
+            s_curl_share_mtx[i] = sceKernelCreateMutex("VitaTubeCurlShMtx", 0, 0, NULL);
+        }
+    }
+    if (s_img_pool_mtx < 0) {
+        s_img_pool_mtx = sceKernelCreateMutex("VitaTubeImgPoolMtx", 0, 0, NULL);
+    }
+    if (s_api_pool_mtx < 0) {
+        s_api_pool_mtx = sceKernelCreateMutex("VitaTubeApiPoolMtx", 0, 0, NULL);
+    }
+    if (s_cdn_pool_mtx < 0) {
+        s_cdn_pool_mtx = sceKernelCreateMutex("VitaTubeCdnPoolMtx", 0, 0, NULL);
+    }
+    if (s_hls_manifest_cache_mtx < 0) {
+        s_hls_manifest_cache_mtx = sceKernelCreateMutex("VitaTubeHlsCacheMtx", 0, 0, NULL);
+    }
+    memset(s_img_curl_pool, 0, sizeof(s_img_curl_pool));
+    memset(s_api_curl_pool, 0, sizeof(s_api_curl_pool));
+    memset(s_cdn_curl_pool, 0, sizeof(s_cdn_curl_pool));
 
     memset(&net_param, 0, sizeof(net_param));
     net_param.memory = net_memory;
@@ -46,17 +256,30 @@ int http_init(void)
         return -1;
     }
     sceNetCtlInit();
-    sceSslInit(512 * 1024);
-    if (sceHttpInit(256 * 1024) < 0) {
+    sceSslInit(4 * 1024 * 1024);
+    if (sceHttpInit(1024 * 1024) < 0) {
         sceNetTerm();
         return -1;
     }
 
     curl_global_init(CURL_GLOBAL_ALL);
+    if (!s_curl_share) {
+        s_curl_share = curl_share_init();
+        if (s_curl_share) {
+            curl_share_setopt(s_curl_share, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
+            curl_share_setopt(s_curl_share, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
+            curl_share_setopt(s_curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(s_curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        }
+    }
 
     http_template = sceHttpCreateTemplate(BROWSER_USER_AGENT,
                                            SCE_HTTP_VERSION_1_1, 0);
     if (http_template < 0) {
+        if (s_curl_share) {
+            curl_share_cleanup(s_curl_share);
+            s_curl_share = NULL;
+        }
         curl_global_cleanup();
         sceHttpTerm();
         sceSslTerm();
@@ -69,84 +292,88 @@ int http_init(void)
     return 0;
 }
 
+typedef struct {
+    char *buf;
+    unsigned int cap;
+    unsigned int len;
+} CurlFixedTextCtx;
+
+static size_t curl_fixed_text_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
+{
+    CurlFixedTextCtx *ctx = (CurlFixedTextCtx *)userp;
+    size_t realsize = size * nmemb;
+    if (!ctx || !ctx->buf || ctx->cap < 2 || realsize == 0) return realsize;
+    unsigned int avail = (ctx->cap - 1 > ctx->len) ? (ctx->cap - 1 - ctx->len) : 0;
+    if (avail > 0) {
+        unsigned int to_copy = (realsize < (size_t)avail) ? (unsigned int)realsize : avail;
+        memcpy(ctx->buf + ctx->len, ptr, to_copy);
+        ctx->len += to_copy;
+        ctx->buf[ctx->len] = '\0';
+    }
+    return realsize;
+}
+
 static int http_request(const char *url, const char *method, const char *body,
                         const char *token, char *response,
                         unsigned int response_size)
 {
-    int connection;
-    int request;
-    int status;
-    int total = 0;
-    int received;
-
     if (!http_ready || !url || !response || response_size < 2) {
         return -1;
     }
+    response[0] = '\0';
 
-    if (s_http_mutex >= 0) sceKernelLockMutex(s_http_mutex, 1, NULL);
+    int slot = -1;
+    CURL *curl = curl_pool_acquire(s_api_curl_pool, CURL_API_POOL_SIZE, s_api_pool_mtx, &slot);
+    if (!curl) return -1;
 
-    vt_log(VT_LOG_DEBUG, "[HTTP] %s %s", method, url);
-    connection = sceHttpCreateConnectionWithURL(http_template, url, 0);
-    if (connection < 0) {
-        vt_log(VT_LOG_ERROR, "[HTTP] Error creando conexion: %d", connection);
-        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-        return connection;
-    }
-    request = sceHttpCreateRequestWithURL(connection,
-                                          strcmp(method, "POST") == 0
-                                              ? SCE_HTTP_METHOD_POST
-                                              : SCE_HTTP_METHOD_GET,
-                                          url, body ? (unsigned int)strlen(body)
-                                                    : 0);
-    if (request < 0) {
-        vt_log(VT_LOG_ERROR, "[HTTP] Error creando request: %d", request);
-        sceHttpDeleteConnection(connection);
-        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-        return request;
+    CurlFixedTextCtx ctx = { response, response_size, 0 };
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: application/json, */*");
+
+    int is_post = (method && strcmp(method, "POST") == 0);
+    if (is_post) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+    } else {
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     }
 
-    sceHttpSetAutoRedirect(request, 1);
-    sceHttpAddRequestHeader(request, "User-Agent", BROWSER_USER_AGENT, SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Accept", "*/*", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Range", "bytes=0-", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Connection", "keep-alive", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpSetConnectTimeOut(request, 15000000);
-    sceHttpSetSendTimeOut(request, 15000000);
-    sceHttpSetRecvTimeOut(request, 35000000);
-
-    sceHttpAddRequestHeader(request, "Accept", "application/json", 0);
-    if (body) {
-        sceHttpAddRequestHeader(request, "Content-Type",
-                                "application/json", 0);
-    }
     if (token && token[0]) {
         char authorization[1024];
-        snprintf(authorization, sizeof(authorization), "Bearer %s", token);
-        sceHttpAddRequestHeader(request, "Authorization", authorization, 0);
-    }
-    status = sceHttpSendRequest(request, body, body ? strlen(body) : 0);
-    if (status >= 0) {
-        sceHttpGetStatusCode(request, &status);
-    }
-    vt_log(VT_LOG_DEBUG, "[HTTP] status=%d url=%s", status, url);
-    if (status >= 0 && status < 400) {
-        do {
-            received = sceHttpReadData(request, response + total,
-                                       response_size - 1 - total);
-            if (received > 0) total += received;
-        } while (received > 0 && total < (int)response_size - 1);
-        response[total >= 0 && total < (int)response_size ? total : 0] = '\0';
-    } else {
-        vt_log(VT_LOG_ERROR, "[HTTP] respuesta fallida status=%d (0x%08X) url=%s",
-               status, (unsigned int)status, url);
-        response[0] = '\0';
-        total = (status < 0) ? status : -status;
+        snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s", token);
+        headers = curl_slist_append(headers, authorization);
     }
 
-    sceHttpDeleteRequest(request);
-    sceHttpDeleteConnection(connection);
-    if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-    return (total > 0) ? total : (total < 0 ? total : -1);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, BROWSER_USER_AGENT);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_fixed_text_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+    curl_slist_free_all(headers);
+    if (res == CURLE_OUT_OF_MEMORY) {
+        http_reclaim_idle_curl_sockets();
+    }
+    curl_pool_release_ex(s_api_curl_pool, CURL_API_POOL_SIZE, s_api_pool_mtx, curl, slot,
+                         res == CURLE_OUT_OF_MEMORY);
+
+    if (res != CURLE_OK || status < 200 || status >= 400) {
+        vt_log(VT_LOG_WARN, "[HTTP] %s fallo curl=%d status=%ld url=%s",
+               is_post ? "POST" : "GET", (int)res, status, url);
+        response[0] = '\0';
+        return (status >= 400) ? -(int)status : -1;
+    }
+
+    return (ctx.len > 0) ? (int)ctx.len : -1;
 }
 
 int http_get(const char *url, char *response, unsigned int response_size)
@@ -166,79 +393,114 @@ int http_post_json(const char *url, const char *body, const char *token,
     return http_request(url, "POST", body, token, response, response_size);
 }
 
+typedef struct {
+    unsigned char *buf;
+    unsigned int cap;
+    unsigned int len;
+    int overflow;
+    volatile int *cancel_flag;
+} CurlFixedBinCtx;
+
+static size_t curl_fixed_bin_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
+{
+    CurlFixedBinCtx *ctx = (CurlFixedBinCtx *)userp;
+    if (!ctx || !ctx->buf) return 0;
+    if (ctx->cancel_flag && *(ctx->cancel_flag)) return 0;
+    size_t realsize = size * nmemb;
+    if (realsize == 0) return 0;
+    if (ctx->len + realsize > (size_t)ctx->cap) {
+        ctx->overflow = 1;
+        return 0;
+    }
+    memcpy(ctx->buf + ctx->len, ptr, realsize);
+    ctx->len += (unsigned int)realsize;
+    return realsize;
+}
+
+static int curl_bin_cancel_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                              curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    volatile int *cancel_flag = (volatile int *)clientp;
+    return (cancel_flag && *cancel_flag) ? 1 : 0;
+}
+
+int http_get_binary_ex(const char *url, void *response, unsigned int response_size,
+                       volatile int *cancel_flag)
+{
+    if (!http_ready || !url || !response || response_size == 0) return -1;
+    if (cancel_flag && *cancel_flag) return -1;
+
+    int slot = -1;
+    CURL *curl = curl_pool_acquire(s_img_curl_pool, CURL_IMG_POOL_SIZE, s_img_pool_mtx, &slot);
+    if (!curl) return -1;
+
+    CurlFixedBinCtx ctx = { (unsigned char *)response, response_size, 0, 0, cancel_flag };
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, BROWSER_USER_AGENT);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_fixed_bin_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+
+    if (cancel_flag) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_bin_cancel_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)cancel_flag);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+    if (res == CURLE_OUT_OF_MEMORY) {
+        http_reclaim_idle_curl_sockets();
+    }
+    curl_pool_release_ex(s_img_curl_pool, CURL_IMG_POOL_SIZE, s_img_pool_mtx, curl, slot,
+                         res == CURLE_OUT_OF_MEMORY);
+
+    if (res != CURLE_OK || ctx.overflow || status < 200 || status >= 400 || ctx.len == 0) {
+        return -1;
+    }
+    return (int)ctx.len;
+}
+
 int http_get_binary(const char *url, void *response, unsigned int response_size)
 {
-    int connection;
-    int request;
-    int status;
-    int total = 0;
-    int received;
-
-    if (!http_ready || !url || !response || response_size == 0) return -1;
-    if (s_http_mutex >= 0) sceKernelLockMutex(s_http_mutex, 1, NULL);
-
-    vt_log(VT_LOG_DEBUG, "[HTTP] GET binario %s", url);
-    connection = sceHttpCreateConnectionWithURL(http_template, url, 0);
-    if (connection < 0) {
-        vt_log(VT_LOG_ERROR, "[HTTP] Error creando conexion binaria: %d", connection);
-        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-        return connection;
-    }
-    request = sceHttpCreateRequestWithURL(connection, SCE_HTTP_METHOD_GET,
-                                          url, 0);
-    if (request < 0) {
-        sceHttpDeleteConnection(connection);
-        if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-        return request;
-    }
-    sceHttpSetAutoRedirect(request, 1);
-    sceHttpAddRequestHeader(request, "User-Agent", BROWSER_USER_AGENT, SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Accept", "*/*", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Range", "bytes=0-", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Connection", "keep-alive", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpSetConnectTimeOut(request, 15000000);
-    sceHttpSetSendTimeOut(request, 15000000);
-    sceHttpSetRecvTimeOut(request, 25000000);
-    status = sceHttpSendRequest(request, NULL, 0);
-    if (status >= 0) sceHttpGetStatusCode(request, &status);
-    vt_log(VT_LOG_DEBUG, "[HTTP] status=%d url=%s", status, url);
-    if (status >= 0 && status < 400) {
-        do {
-            received = sceHttpReadData(request, (char *)response + total,
-                                       response_size - total);
-            if (received > 0) total += received;
-        } while (received > 0 && total < (int)response_size);
-    } else {
-        total = -1;
-    }
-    sceHttpDeleteRequest(request);
-    sceHttpDeleteConnection(connection);
-    if (s_http_mutex >= 0) sceKernelUnlockMutex(s_http_mutex, 1);
-    return total;
+    return http_get_binary_ex(url, response, response_size, NULL);
 }
 
 typedef struct {
-    FILE *fp;
+    HttpStreamWriteFn write_fn;
+    void *write_userp;
+    int is_live;
     volatile int *stop_flag;
     volatile unsigned int *bytes_downloaded;
-    unsigned int total;
+    uint64_t total;
 } CurlStreamDownloadCtx;
 
 static size_t curl_stream_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
 {
     CurlStreamDownloadCtx *ctx = (CurlStreamDownloadCtx *)userp;
-    if (!ctx || !ctx->fp) return 0;
+    if (!ctx || !ctx->write_fn) return 0;
     if (ctx->stop_flag && *(ctx->stop_flag)) {
         return 0; /* Abortar descarga inmediatamente si el usuario cambio de video */
     }
     size_t realsize = size * nmemb;
     if (realsize == 0) return 0;
-    size_t written = fwrite(ptr, 1, realsize, ctx->fp);
+    size_t written = ctx->write_fn(ctx->write_userp, ptr, realsize, ctx->is_live);
     if (written > 0) {
-        fflush(ctx->fp);
-        ctx->total += (unsigned int)written;
+        ctx->total += (uint64_t)written;
         if (ctx->bytes_downloaded) {
-            *(ctx->bytes_downloaded) = ctx->total;
+            *(ctx->bytes_downloaded) = (ctx->total > 0xFFFFFF00ULL)
+                ? 0xFFFFFF00U : (unsigned int)ctx->total;
         }
     }
     return written;
@@ -256,6 +518,7 @@ static volatile int s_avail_audio_count = 0;
 static char s_active_audio_id[64] = "";
 static char s_active_audio_label[64] = "";
 static volatile int s_high_bitrate_stream = 0;
+static volatile int s_is_live_stream = 0;
 static volatile uint64_t *s_stream_read_pos_ptr = NULL;
 static volatile int *s_stream_urgent_ptr = NULL;
 
@@ -429,6 +692,7 @@ void http_clear_available_qualities(void)
     s_active_height = 0;
     s_active_fps = 0;
     s_high_bitrate_stream = 0;
+    s_is_live_stream = 0;
 }
 
 int http_get_available_qualities(HttpQualityOption *out, int max_count)
@@ -506,6 +770,11 @@ int http_is_high_bitrate_stream(void)
     return s_high_bitrate_stream;
 }
 
+int http_is_live_stream(void)
+{
+    return s_is_live_stream;
+}
+
 void http_set_stream_read_pos(volatile uint64_t *read_pos_ptr, volatile int *urgent_ptr)
 {
     s_stream_read_pos_ptr = read_pos_ptr;
@@ -570,17 +839,6 @@ static size_t curl_dyn_write_cb(void *ptr, size_t size, size_t nmemb, void *user
     return realsize;
 }
 
-static int curl_sockopt_rcvbuf_cb(void *clientp, curl_socket_t curlfd, curlsocktype purpose)
-{
-    (void)clientp;
-    if (purpose == CURLSOCKTYPE_IPCXN) {
-        /* 64 KB por socket: evita agotar mbufs de sceNet al cambiar calidad rapidamente */
-        int rcvbuf = 64 * 1024;
-        setsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    }
-    return CURL_SOCKOPT_OK;
-}
-
 static int curl_fetch_dyn_reuse_ex(CURL *curl, const char *url, const char *ua,
                                    CurlDynBufCtx *ctx, long timeout_sec,
                                    int fresh_connect, curl_off_t max_recv_speed,
@@ -590,6 +848,11 @@ static int curl_fetch_dyn_reuse_ex(CURL *curl, const char *url, const char *ua,
     ctx->len = 0;
     if (ctx->buf && ctx->cap > 0) ctx->buf[0] = '\0';
 
+    http_apply_curl_fast_opts(curl);
+    /* Permitir hasta 4 sockets Keep-Alive por worker CDN para absorber redirecciones 302
+     * (manifest/redirector -> rr*.googlevideo.com) y rotacion multi-nodo en directos sin
+     * repetir handshakes TLS; al cerrar el stream se drenan todos los handles CDN. */
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -598,17 +861,10 @@ static int curl_fetch_dyn_reuse_ex(CURL *curl, const char *url, const char *ua,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_dyn_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)ctx);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
-    curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
-    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, fresh_connect ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, max_recv_speed);
-    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, curl_sockopt_rcvbuf_cb);
-    curl_easy_setopt(curl, CURLOPT_SOCKOPTDATA, NULL);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     if (ctx->stop_flag) {
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_stop_progress_cb);
@@ -618,6 +874,9 @@ static int curl_fetch_dyn_reuse_ex(CURL *curl, const char *url, const char *ua,
     }
 
     CURLcode res = curl_easy_perform(curl);
+    if (res == CURLE_OUT_OF_MEMORY) {
+        http_reclaim_idle_curl_sockets();
+    }
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     if (out_curl_err) *out_curl_err = (int)res;
@@ -632,6 +891,191 @@ static int curl_fetch_dyn_reuse(CURL *curl, const char *url, const char *ua,
                                 CurlDynBufCtx *ctx, long timeout_sec)
 {
     return curl_fetch_dyn_reuse_ex(curl, url, ua, ctx, timeout_sec, 0, 0, NULL, NULL);
+}
+
+/* ============================================================================
+ * Receptor inteligente para playlists .m3u8 (VOD y Directos DVR de 4-24+ horas):
+ * - Activa compresion gzip/deflate (reduce playlists DVR de ~6 MB a ~180 KB).
+ * - Si es VOD (#EXT-X-PLAYLIST-TYPE:VOD), conserva el 100% de segmentos (hasta 16 MB).
+ * - Si es Directo DVR sin VOD, compacta al vuelo manteniendo cabecera + cola reciente
+ *   (~96 KB) y llevando la cuenta exacta de segmentos descartados (dropped_segs),
+ *   evitando desbordar max_cap (2 MB) y evitando miles de malloc() cada 2 segundos.
+ * ============================================================================ */
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    size_t max_cap;
+    long long dropped_segs;
+    int vod_checked;
+    int is_vod_playlist;
+    volatile int *stop_flag;
+} CurlM3u8BufCtx;
+
+static void compact_m3u8_live_tail(CurlM3u8BufCtx *ctx)
+{
+    if (!ctx || !ctx->buf || ctx->is_vod_playlist || ctx->len <= 128 * 1024) return;
+    ctx->buf[ctx->len] = '\0';
+
+    if (strstr((const char *)ctx->buf, "#EXT-X-PLAYLIST-TYPE:VOD") != NULL ||
+        strstr((const char *)ctx->buf, "#EXT-X-ENDLIST") != NULL) {
+        ctx->is_vod_playlist = 1;
+        ctx->vod_checked = 1;
+        return;
+    }
+    ctx->vod_checked = 1;
+
+    /* Localizar el fin de la cabecera M3U8 (antes del primer #EXTINF o primera URL) */
+    size_t pos = 0;
+    size_t hdr_end = 0;
+    while (pos < ctx->len) {
+        const uint8_t *nl = (const uint8_t *)memchr(ctx->buf + pos, '\n', ctx->len - pos);
+        if (!nl) break;
+        size_t l_len = (size_t)(nl - (ctx->buf + pos));
+        const char *lp = (const char *)(ctx->buf + pos);
+        if (strncmp(lp, "#EXTINF:", 8) == 0 ||
+            (l_len > 8 && lp[0] != '#' &&
+             (strncmp(lp, "https://", 8) == 0 || strncmp(lp, "http://", 7) == 0))) {
+            hdr_end = pos;
+            break;
+        }
+        pos = (size_t)(nl - ctx->buf) + 1;
+    }
+    if (hdr_end == 0 || hdr_end > 64 * 1024 || ctx->len <= hdr_end + 48 * 1024) return;
+
+    size_t target = ctx->len - 32 * 1024;
+    if (target <= hdr_end) return;
+    const uint8_t *cut_nl = (const uint8_t *)memchr(ctx->buf + target, '\n', ctx->len - target);
+    if (!cut_nl) return;
+    size_t cut_pos = (size_t)(cut_nl - ctx->buf) + 1;
+
+    /* No partir un par #EXTINF + URL por la mitad */
+    if (cut_pos + 8 < ctx->len &&
+        (strncmp((const char *)(ctx->buf + cut_pos), "https://", 8) == 0 ||
+         strncmp((const char *)(ctx->buf + cut_pos), "http://", 7) == 0)) {
+        const uint8_t *next_nl = (const uint8_t *)memchr(ctx->buf + cut_pos, '\n', ctx->len - cut_pos);
+        if (!next_nl) return;
+        cut_pos = (size_t)(next_nl - ctx->buf) + 1;
+    }
+    if (cut_pos <= hdr_end || cut_pos >= ctx->len) return;
+
+    long long dropped = 0;
+    size_t scan = hdr_end;
+    while (scan < cut_pos) {
+        const uint8_t *nl = (const uint8_t *)memchr(ctx->buf + scan, '\n', cut_pos - scan);
+        size_t l_len = nl ? (size_t)(nl - (ctx->buf + scan)) : (cut_pos - scan);
+        while (l_len > 0 && (ctx->buf[scan + l_len - 1] == '\r' || ctx->buf[scan + l_len - 1] == ' ')) {
+            l_len--;
+        }
+        const char *lp = (const char *)(ctx->buf + scan);
+        if (l_len > 8 && lp[0] != '#' &&
+            (strncmp(lp, "https://", 8) == 0 || strncmp(lp, "http://", 7) == 0)) {
+            dropped++;
+        }
+        if (!nl) break;
+        scan = (size_t)(nl - ctx->buf) + 1;
+    }
+
+    size_t tail_len = ctx->len - cut_pos;
+    memmove(ctx->buf + hdr_end, ctx->buf + cut_pos, tail_len);
+    ctx->len = hdr_end + tail_len;
+    ctx->buf[ctx->len] = '\0';
+    ctx->dropped_segs += dropped;
+}
+
+static size_t curl_m3u8_write_cb(void *ptr, size_t size, size_t nmemb, void *userp)
+{
+    CurlM3u8BufCtx *ctx = (CurlM3u8BufCtx *)userp;
+    if (!ctx) return 0;
+    if (ctx->stop_flag && *(ctx->stop_flag)) return 0;
+    size_t realsize = size * nmemb;
+    if (realsize == 0) return 0;
+
+    if (ctx->len + realsize + 1 > ctx->cap) {
+        size_t new_cap = ctx->cap ? ctx->cap * 2 : (64 * 1024);
+        while (new_cap < ctx->len + realsize + 1) {
+            new_cap *= 2;
+        }
+        if (new_cap > ctx->max_cap) {
+            if (ctx->len + realsize + 1 > ctx->max_cap) return 0;
+            new_cap = ctx->max_cap;
+        }
+        uint8_t *nb = (uint8_t *)realloc(ctx->buf, new_cap);
+        if (!nb) return 0;
+        ctx->buf = nb;
+        ctx->cap = new_cap;
+    }
+    memcpy(ctx->buf + ctx->len, ptr, realsize);
+    ctx->len += realsize;
+    ctx->buf[ctx->len] = '\0';
+
+    if (!ctx->vod_checked && ctx->len >= 1024) {
+        char save = (char)ctx->buf[1024];
+        ctx->buf[1024] = '\0';
+        if (strstr((const char *)ctx->buf, "#EXT-X-PLAYLIST-TYPE:VOD") != NULL ||
+            strstr((const char *)ctx->buf, "#EXT-X-ENDLIST") != NULL) {
+            ctx->is_vod_playlist = 1;
+        }
+        ctx->buf[1024] = (uint8_t)save;
+        ctx->vod_checked = 1;
+    }
+
+    if (!ctx->is_vod_playlist && ctx->len > 128 * 1024) {
+        compact_m3u8_live_tail(ctx);
+    }
+    return realsize;
+}
+
+static int curl_fetch_m3u8_reuse(CURL *curl, const char *url, const char *ua,
+                                 CurlM3u8BufCtx *ctx, long timeout_sec,
+                                 int *out_curl_err, long *out_http_code)
+{
+    if (!curl || !url || !ctx) return -1;
+    ctx->len = 0;
+    ctx->dropped_segs = 0;
+    ctx->vod_checked = 0;
+    ctx->is_vod_playlist = 0;
+    if (ctx->max_cap < 16 * 1024 * 1024) {
+        ctx->max_cap = 16 * 1024 * 1024;
+    }
+    if (ctx->buf && ctx->cap > 0) ctx->buf[0] = '\0';
+
+    http_apply_curl_fast_opts(curl);
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_m3u8_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)ctx);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
+    curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 0L);
+    curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)0);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
+    if (ctx->stop_flag) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_stop_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)ctx->stop_flag);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, NULL);
+    if (res == CURLE_OUT_OF_MEMORY) {
+        http_reclaim_idle_curl_sockets();
+    }
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    if (out_curl_err) *out_curl_err = (int)res;
+    if (out_http_code) *out_http_code = code;
+    if (res != CURLE_OK || code >= 400 || ctx->len == 0) {
+        return -1;
+    }
+    return (int)ctx->len;
 }
 
 static void hls_sleep_interruptible(int total_ms, volatile int *stop_flag)
@@ -674,7 +1118,9 @@ typedef struct {
     uint8_t video_cc;
     uint8_t audio_cc;
     uint64_t next_audio_pts;
+    int64_t audio_pts_offset;
     int has_pts_init;
+    int has_audio_stream;
     uint8_t *audio_ts_buf;
     size_t audio_ts_cap;
     uint8_t *out_buf;
@@ -712,7 +1158,8 @@ static void ts_build_pat_packet(uint8_t pkt[188], uint8_t *cc)
     s[15] = (uint8_t)(crc & 0xFF);
 }
 
-static void ts_build_pmt_packet(uint8_t pkt[188], uint16_t video_pid, uint16_t audio_pid, uint8_t *cc)
+static void ts_build_pmt_packet(uint8_t pkt[188], uint16_t video_pid, uint16_t audio_pid,
+                                int include_audio, uint8_t *cc)
 {
     memset(pkt, 0xFF, 188);
     pkt[0] = 0x47;
@@ -725,7 +1172,7 @@ static void ts_build_pmt_packet(uint8_t pkt[188], uint16_t video_pid, uint16_t a
     uint8_t *s = pkt + 5;
     s[0] = 0x02; /* table_id = PMT */
     s[1] = 0xB0;
-    s[2] = 0x17; /* section_length = 23 (9 + 5 + 5 + 4) */
+    s[2] = include_audio ? 0x17 : 0x12; /* 23 (video+audio) o 18 (solo video) */
     s[3] = 0x00;
     s[4] = 0x01; /* program_number = 1 */
     s[5] = 0xC1; /* version=0, current_next=1 */
@@ -743,18 +1190,22 @@ static void ts_build_pmt_packet(uint8_t pkt[188], uint16_t video_pid, uint16_t a
     s[15] = 0xF0;
     s[16] = 0x00;
 
-    /* Stream 2: ADTS AAC audio (0x0F) */
-    s[17] = 0x0F;
-    s[18] = (uint8_t)(0xE0 | ((audio_pid >> 8) & 0x1F));
-    s[19] = (uint8_t)(audio_pid & 0xFF);
-    s[20] = 0xF0;
-    s[21] = 0x00;
+    size_t crc_off = 17;
+    if (include_audio) {
+        /* Stream 2: ADTS AAC audio (0x0F) */
+        s[17] = 0x0F;
+        s[18] = (uint8_t)(0xE0 | ((audio_pid >> 8) & 0x1F));
+        s[19] = (uint8_t)(audio_pid & 0xFF);
+        s[20] = 0xF0;
+        s[21] = 0x00;
+        crc_off = 22;
+    }
 
-    uint32_t crc = mpegts_crc32(s, 22);
-    s[22] = (uint8_t)((crc >> 24) & 0xFF);
-    s[23] = (uint8_t)((crc >> 16) & 0xFF);
-    s[24] = (uint8_t)((crc >> 8) & 0xFF);
-    s[25] = (uint8_t)(crc & 0xFF);
+    uint32_t crc = mpegts_crc32(s, crc_off);
+    s[crc_off + 0] = (uint8_t)((crc >> 24) & 0xFF);
+    s[crc_off + 1] = (uint8_t)((crc >> 16) & 0xFF);
+    s[crc_off + 2] = (uint8_t)((crc >> 8) & 0xFF);
+    s[crc_off + 3] = (uint8_t)(crc & 0xFF);
 }
 
 static size_t ts_append_audio_pes(SimpleTsMuxer *mux, size_t cur_pkts,
@@ -847,7 +1298,32 @@ static size_t ts_append_audio_pes(SimpleTsMuxer *mux, size_t cur_pkts,
     return cur_pkts;
 }
 
-static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_data, size_t a_len)
+static int is_valid_adts_header_at(const uint8_t *buf, size_t len, size_t off,
+                                   size_t *out_flen, uint8_t *out_sr_idx)
+{
+    if (off + 7 > len) return 0;
+    /* Syncword 0xFFF y layer == 00 */
+    if (buf[off] != 0xFF || (buf[off + 1] & 0xF6) != 0xF0) return 0;
+    uint8_t sr_idx = (uint8_t)((buf[off + 2] >> 2) & 0x0F);
+    if (sr_idx >= 13) return 0; /* 13..15 reservados/invalidos en ADTS AAC */
+    size_t flen = ((size_t)(buf[off + 3] & 0x03) << 11) |
+                  ((size_t)buf[off + 4] << 3) |
+                  ((size_t)((buf[off + 5] >> 5) & 0x07));
+    if (flen < 7 || off + flen > len) return 0;
+    /* Si quedan bytes tras este frame, verificar que el siguiente frame tambien sincronice */
+    size_t next = off + flen;
+    if (next + 2 <= len) {
+        int next_is_adts = (buf[next] == 0xFF && (buf[next + 1] & 0xF6) == 0xF0);
+        int next_is_id3  = (next + 3 <= len && buf[next] == 'I' && buf[next + 1] == 'D' && buf[next + 2] == '3');
+        if (!next_is_adts && !next_is_id3) return 0;
+    }
+    if (out_flen) *out_flen = flen;
+    if (out_sr_idx) *out_sr_idx = sr_idx;
+    return 1;
+}
+
+static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_data, size_t a_len,
+                                          int has_v_pts, uint64_t first_v_pts)
 {
     static const uint32_t sr_table[16] = {
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
@@ -856,8 +1332,60 @@ static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_d
 
     if (!mux || !a_data || a_len < 16) return 0;
 
+    /* Soporte nativo si la pista de audio ya viene encapsulada en paquetes MPEG-TS (0x47 cada 188B) */
+    if (a_len >= 376 && a_data[0] == 0x47 && a_data[188] == 0x47) {
+        size_t total_ts = a_len / 188;
+        uint16_t pmt_pid = 0;
+        uint16_t src_aud_pid = 0;
+        for (size_t i = 0; i < total_ts; i++) {
+            const uint8_t *p = a_data + i * 188;
+            if (p[0] != 0x47) continue;
+            uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+            if (pid == 0x0000 && (p[1] & 0x40) && (p[3] & 0x10)) {
+                size_t poff = (p[3] & 0x20) ? (size_t)(5 + p[4]) : 4;
+                if (poff + 1 < 188) {
+                    poff += 1 + p[poff];
+                    if (poff + 12 <= 188 && p[poff] == 0x00) {
+                        pmt_pid = (uint16_t)(((p[poff + 10] & 0x1F) << 8) | p[poff + 11]);
+                    }
+                }
+            } else if (pid != 0x0000 && pid != pmt_pid && pid != 0x0FFF &&
+                       pid != 0x0011 && pid != 0x1FFF && src_aud_pid == 0) {
+                src_aud_pid = pid;
+            }
+        }
+        if (src_aud_pid != 0) {
+            size_t need_bytes = total_ts * 188;
+            if (need_bytes > mux->audio_ts_cap) {
+                size_t new_cap = mux->audio_ts_cap ? mux->audio_ts_cap * 2 : (128 * 1024);
+                while (new_cap < need_bytes) new_cap *= 2;
+                uint8_t *nb = (uint8_t *)realloc(mux->audio_ts_buf, new_cap);
+                if (!nb) return 0;
+                mux->audio_ts_buf = nb;
+                mux->audio_ts_cap = new_cap;
+            }
+            size_t out_pkts = 0;
+            for (size_t i = 0; i < total_ts; i++) {
+                const uint8_t *p = a_data + i * 188;
+                if (p[0] != 0x47) continue;
+                uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+                if (pid != src_aud_pid) continue;
+                uint8_t *dst = mux->audio_ts_buf + out_pkts * 188;
+                memcpy(dst, p, 188);
+                dst[1] = (uint8_t)((dst[1] & 0xE0) | ((mux->audio_pid >> 8) & 0x1F));
+                dst[2] = (uint8_t)(mux->audio_pid & 0xFF);
+                if (dst[3] & 0x10) {
+                    dst[3] = (uint8_t)((dst[3] & 0xF0) | (mux->audio_cc & 0x0F));
+                    mux->audio_cc = (uint8_t)((mux->audio_cc + 1) & 0x0F);
+                }
+                out_pkts++;
+            }
+            if (out_pkts > 0) return out_pkts;
+        }
+    }
+
     size_t off = 0;
-    uint64_t base_pts = mux->has_pts_init ? mux->next_audio_pts : 0;
+    uint64_t id3_pts = 0;
     int got_id3_pts = 0;
 
     /* Saltar encabezados ID3 al inicio y extraer transportStreamTimestamp (90kHz PTS) */
@@ -878,7 +1406,7 @@ static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_d
                              ((uint64_t)q[2] << 40) | ((uint64_t)q[3] << 32) |
                              ((uint64_t)q[4] << 24) | ((uint64_t)q[5] << 16) |
                              ((uint64_t)q[6] << 8)  | ((uint64_t)q[7]);
-                base_pts = v & 0x1FFFFFFFFULL;
+                id3_pts = v & 0x1FFFFFFFFULL;
                 got_id3_pts = 1;
                 break;
             }
@@ -886,8 +1414,35 @@ static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_d
         off = id3_end;
     }
 
-    if (got_id3_pts) {
-        mux->has_pts_init = 1;
+    uint64_t base_pts = 0;
+    if (!mux->has_pts_init) {
+        /* Segmento inicial: calcular un unico offset constante de epoch si la pista doblada
+         * arranca en un epoch distinto al video (>1s), sin saltar PTS en segmentos posteriores. */
+        if (got_id3_pts) {
+            base_pts = id3_pts;
+            if (has_v_pts) {
+                int64_t epoch_diff = (int64_t)(((first_v_pts - id3_pts) & 0x1FFFFFFFFULL) << 31) >> 31;
+                if (epoch_diff > 90000LL || epoch_diff < -90000LL) {
+                    mux->audio_pts_offset = epoch_diff;
+                    base_pts = first_v_pts;
+                } else {
+                    mux->audio_pts_offset = 0;
+                }
+            }
+        } else if (has_v_pts) {
+            base_pts = first_v_pts;
+            mux->audio_pts_offset = 0;
+        }
+    } else {
+        /* Segmentos 1..N: mantener reloj de audio 100% continuo por muestras (sin underrun ni saltos) */
+        base_pts = mux->next_audio_pts;
+        if (got_id3_pts) {
+            uint64_t adj_id3 = (uint64_t)((int64_t)id3_pts + mux->audio_pts_offset) & 0x1FFFFFFFFULL;
+            int64_t drift = (int64_t)(((adj_id3 - base_pts) & 0x1FFFFFFFFULL) << 31) >> 31;
+            if (drift > 2LL * 90000LL || drift < -2LL * 90000LL) {
+                base_pts = adj_id3;
+            }
+        }
     }
 
     size_t audio_pkts = 0;
@@ -895,25 +1450,24 @@ static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_d
     uint32_t sample_rate = 44100;
 
     while (off + 7 <= a_len) {
-        /* Buscar syncword ADTS 0xFFF */
-        if (a_data[off] != 0xFF || (a_data[off + 1] & 0xF0) != 0xF0) {
+        size_t first_flen = 0;
+        uint8_t first_sr_idx = 0;
+        if (!is_valid_adts_header_at(a_data, a_len, off, &first_flen, &first_sr_idx)) {
             off++;
             continue;
         }
 
         size_t group_start = off;
+        sample_rate = sr_table[first_sr_idx];
         uint64_t group_pts = base_pts + (frame_idx * 1024ULL * 90000ULL) / sample_rate;
         int group_frames = 0;
 
         /* Agrupar hasta 4 frames ADTS (~85-93 ms) en un solo paquete PES */
         while (group_frames < 4 && off + 7 <= a_len) {
-            if (a_data[off] != 0xFF || (a_data[off + 1] & 0xF0) != 0xF0) break;
-            uint8_t sr_idx = (uint8_t)((a_data[off + 2] >> 2) & 0x0F);
+            size_t flen = 0;
+            uint8_t sr_idx = 0;
+            if (!is_valid_adts_header_at(a_data, a_len, off, &flen, &sr_idx)) break;
             sample_rate = sr_table[sr_idx];
-            size_t flen = ((size_t)(a_data[off + 3] & 0x03) << 11) |
-                          ((size_t)a_data[off + 4] << 3) |
-                          ((size_t)((a_data[off + 5] >> 5) & 0x07));
-            if (flen < 7 || off + flen > a_len) break;
             off += flen;
             frame_idx++;
             group_frames++;
@@ -929,8 +1483,10 @@ static size_t mux_adts_segment_to_ts_pkts(SimpleTsMuxer *mux, const uint8_t *a_d
                                          group_pts);
     }
 
-    mux->next_audio_pts = base_pts + (frame_idx * 1024ULL * 90000ULL) / sample_rate;
-    mux->has_pts_init = 1;
+    if (audio_pkts > 0) {
+        mux->next_audio_pts = (base_pts + (frame_idx * 1024ULL * 90000ULL) / sample_rate) & 0x1FFFFFFFFULL;
+        mux->has_pts_init = 1;
+    }
     return audio_pkts;
 }
 
@@ -1031,12 +1587,13 @@ static uint16_t ts_detect_video_pid(const uint8_t *v_data, size_t v_start, size_
     return 0x0100;
 }
 
-static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
+static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux,
+                                               HttpStreamWriteFn write_fn, void *write_userp,
                                                uint8_t *v_data, size_t v_len,
                                                const uint8_t *a_data, size_t a_len,
-                                               int gentle_io)
+                                               int is_live)
 {
-    if (!mux || !fp || !v_data || v_len < 188) return 0;
+    if (!mux || !write_fn || !v_data || v_len < 188) return 0;
 
     /* Alinear al primer sync byte 0x47 */
     size_t v_start = 0;
@@ -1050,10 +1607,28 @@ static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
         mux->audio_pid = (mux->video_pid == 0x0101) ? 0x0102 : 0x0101;
     }
 
-    /* Convertir segmento ADTS AAC a paquetes TS */
-    size_t a_pkts = (a_data && a_len > 0) ? mux_adts_segment_to_ts_pkts(mux, a_data, a_len) : 0;
+    /* Extraer el primer PTS real del segmento de video para sincronizar el audio al mismo epoch */
+    uint64_t first_v_pts = 0;
+    int has_first_v_pts = 0;
+    for (size_t i = 0; i < total_v_pkts; i++) {
+        const uint8_t *p = v_data + v_start + i * 188;
+        if (p[0] != 0x47) continue;
+        uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
+        if (pid == mux->video_pid && ts_pkt_extract_pts(p, &first_v_pts)) {
+            has_first_v_pts = 1;
+            break;
+        }
+    }
 
-    /* Ensamblar todo el segmento en un unico buffer en RAM para escribirlo con pocos fwrite() a ux0 */
+    /* Convertir segmento ADTS/TS AAC a paquetes TS sincronizados */
+    size_t a_pkts = (a_data && a_len > 0)
+        ? mux_adts_segment_to_ts_pkts(mux, a_data, a_len, has_first_v_pts, first_v_pts)
+        : 0;
+    if (a_pkts > 0) {
+        mux->has_audio_stream = 1;
+    }
+
+    /* Ensamblar todo el segmento en un unico buffer en RAM */
     size_t need_out = (total_v_pkts + a_pkts + 4) * 188;
     if (need_out > mux->out_cap) {
         size_t new_cap = mux->out_cap ? mux->out_cap * 2 : (512 * 1024);
@@ -1067,25 +1642,38 @@ static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
     uint8_t *dst = mux->out_buf;
     size_t out_off = 0;
 
-    /* Emitir PAT + PMT actualizados con Video (0x1B) + Audio AAC (0x0F) */
+    /* Emitir PAT + PMT: solo declarar stream AAC (0x0F) si realmente existen paquetes de audio validos,
+     * evitando que ffmpeg/libmpv quede bloqueado esperando parametros de un stream de 0 canales. */
     ts_build_pat_packet(dst + out_off, &mux->pat_cc);
     out_off += 188;
-    ts_build_pmt_packet(dst + out_off, mux->video_pid, mux->audio_pid, &mux->pmt_cc);
+    ts_build_pmt_packet(dst + out_off, mux->video_pid, mux->audio_pid, mux->has_audio_stream, &mux->pmt_cc);
     out_off += 188;
 
     /*
-     * Intercalar video y audio por timestamp PTS (en fronteras de cuadro PUSI=1).
-     * Esto garantiza que el primer keyframe (IDR + SPS + PPS) nunca quede partido
-     * por segundos de audio en directos estaticos o videos de bajo movimiento,
-     * permitiendo que libavformat/mpegts y SceVideodec detecten el stream al instante.
+     * Intercalar video y audio por timestamp PTS (en fronteras de cuadro PUSI=1),
+     * garantizando ademas que el primer PES de audio aparezca dentro de los primeros ~16 KB
+     * para que libavformat/mpegts detecte ambos streams de inmediato dentro de probesize.
      */
     size_t ai = 0;
+    size_t video_pkts_emitted = 0;
     int seen_first_video_frame = 0;
     for (size_t i = 0; i < total_v_pkts; i++) {
         uint8_t *p = v_data + v_start + i * 188;
         if (p[0] != 0x47) continue;
         uint16_t pid = (uint16_t)(((p[1] & 0x1F) << 8) | p[2]);
         if (pid != mux->video_pid) continue;
+
+        /* Si el primer IDR supera 64 paquetes TS (~12 KB), inyectar el primer PES de audio en su propio PID */
+        if (ai == 0 && a_pkts > 0 && video_pkts_emitted == 64) {
+            memcpy(dst + out_off, mux->audio_ts_buf, 188);
+            out_off += 188;
+            ai = 1;
+            while (ai < a_pkts && (mux->audio_ts_buf[ai * 188 + 1] & 0x40) == 0) {
+                memcpy(dst + out_off, mux->audio_ts_buf + ai * 188, 188);
+                out_off += 188;
+                ai++;
+            }
+        }
 
         if ((p[1] & 0x40) != 0) {
             if (seen_first_video_frame) {
@@ -1116,13 +1704,18 @@ static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
             seen_first_video_frame = 1;
         }
 
-        /* Mantener continuity_counter continuo a traves de todos los segmentos */
+        /* Mantener continuity_counter continuo a traves de todos los segmentos
+         * (ISO/IEC 13818-1 2.4.3.3: paquetes solo-adaptation con PCR repiten el CC previo) */
         if (p[3] & 0x10) {
             p[3] = (uint8_t)((p[3] & 0xF0) | (mux->video_cc & 0x0F));
             mux->video_cc = (uint8_t)((mux->video_cc + 1) & 0x0F);
+        } else {
+            uint8_t prev_cc = (uint8_t)((mux->video_cc + 15) & 0x0F);
+            p[3] = (uint8_t)((p[3] & 0xF0) | prev_cc);
         }
         memcpy(dst + out_off, p, 188);
         out_off += 188;
+        video_pkts_emitted++;
     }
 
     while (ai < a_pkts) {
@@ -1133,29 +1726,17 @@ static size_t mux_write_interleaved_segment_ex(SimpleTsMuxer *mux, FILE *fp,
 
     if (out_off == 0) return 0;
 
-    /* En arranque rapido escribir en bloques de 256 KB; durante reproduccion con colchon,
-     * escribir en bloques suaves de 64 KB con pausa de 4 ms para no saturar ux0: */
-    size_t written_total = 0;
-    const size_t chunk_max = gentle_io ? (64 * 1024) : (256 * 1024);
-    const SceUInt delay_us = gentle_io ? 4000 : 1000;
-    while (written_total < out_off) {
-        size_t rem = out_off - written_total;
-        size_t chunk = (rem > chunk_max) ? chunk_max : rem;
-        size_t w = fwrite(dst + written_total, 1, chunk, fp);
-        if (w == 0) break;
-        written_total += w;
-        if (written_total < out_off) {
-            sceKernelDelayThread(delay_us);
-        }
-    }
-    return written_total;
+    return write_fn(write_userp, dst, out_off, is_live);
 }
 
-static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux, FILE *fp,
+static size_t mux_write_interleaved_segment(SimpleTsMuxer *mux,
+                                            HttpStreamWriteFn write_fn, void *write_userp,
                                             uint8_t *v_data, size_t v_len,
-                                            const uint8_t *a_data, size_t a_len)
+                                            const uint8_t *a_data, size_t a_len,
+                                            int is_live)
 {
-    return mux_write_interleaved_segment_ex(mux, fp, v_data, v_len, a_data, a_len, 0);
+    return mux_write_interleaved_segment_ex(mux, write_fn, write_userp,
+                                            v_data, v_len, a_data, a_len, is_live);
 }
 
 static int extract_attr_quoted(const char *line, const char *key, char *out, size_t out_sz)
@@ -1171,6 +1752,43 @@ static int extract_attr_quoted(const char *line, const char *key, char *out, siz
     if (len == 0 || len >= out_sz) return -1;
     memcpy(out, p, len);
     out[len] = '\0';
+    return 0;
+}
+
+static int is_incompatible_hls_fmp4_or_webm(const char *group_id, const char *uri)
+{
+    if (group_id && group_id[0]) {
+        if (strncmp(group_id, "139", 3) == 0 ||
+            strncmp(group_id, "140", 3) == 0 ||
+            strncmp(group_id, "249", 3) == 0 ||
+            strncmp(group_id, "250", 3) == 0 ||
+            strncmp(group_id, "251", 3) == 0) {
+            return 1;
+        }
+    }
+    if (uri && uri[0]) {
+        if (strstr(uri, "/itag/133/") != NULL ||
+            strstr(uri, "/itag/134/") != NULL ||
+            strstr(uri, "/itag/135/") != NULL ||
+            strstr(uri, "/itag/136/") != NULL ||
+            strstr(uri, "/itag/137/") != NULL ||
+            strstr(uri, "/itag/139/") != NULL ||
+            strstr(uri, "/itag/140/") != NULL ||
+            strstr(uri, "/itag/160/") != NULL ||
+            strstr(uri, "/itag/249/") != NULL ||
+            strstr(uri, "/itag/250/") != NULL ||
+            strstr(uri, "/itag/251/") != NULL ||
+            strstr(uri, "/itag/298/") != NULL ||
+            strstr(uri, "/itag/299/") != NULL ||
+            strstr(uri, "mime/video%2Fmp4") != NULL ||
+            strstr(uri, "mime/audio%2Fmp4") != NULL ||
+            strstr(uri, "mime/audio%2Fwebm") != NULL ||
+            strstr(uri, "mime=video%2Fmp4") != NULL ||
+            strstr(uri, "mime=audio%2Fmp4") != NULL ||
+            strstr(uri, "mime=audio%2Fwebm") != NULL) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1294,29 +1912,37 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                 cur_fps = fps;
                 cur_group[0] = '\0';
                 if (extract_attr_quoted(info_line, "AUDIO=\"", cur_group, sizeof(cur_group)) == 0) {
-                    pending_type = is_bad ? 0 : 2;
-                    cur_score = score;
+                    /* Descartar variantes fMP4/WebM (AUDIO="140"/"251", etc.): nuestro muxer requiere MPEG-TS/ADTS */
+                    if (is_incompatible_hls_fmp4_or_webm(cur_group, NULL)) {
+                        pending_type = 0;
+                    } else {
+                        pending_type = is_bad ? 0 : 2;
+                        cur_score = score;
+                    }
                 } else {
                     pending_type = is_bad ? 0 : 1;
                     cur_score = score;
                 }
             } else if (p[0] != '#' && pending_type != 0) {
                 if ((strncmp(p, "https://", 8) == 0 || strncmp(p, "http://", 7) == 0) && len < 2048) {
-                    if (pending_type == 1 && cur_score > best_mux_score) {
-                        memcpy(best_mux_url, p, len);
-                        best_mux_url[len] = '\0';
-                        best_mux_score = cur_score;
-                        best_mux_w = cur_w;
-                        best_mux_h = cur_h;
-                        best_mux_fps = cur_fps;
-                    } else if (pending_type == 2 && cur_score > best_dual_score) {
-                        memcpy(best_dual_url, p, len);
-                        best_dual_url[len] = '\0';
-                        snprintf(best_audio_group, sizeof(best_audio_group), "%s", cur_group);
-                        best_dual_score = cur_score;
-                        best_dual_w = cur_w;
-                        best_dual_h = cur_h;
-                        best_dual_fps = cur_fps;
+                    char cand_url[2048];
+                    memcpy(cand_url, p, len);
+                    cand_url[len] = '\0';
+                    if (!is_incompatible_hls_fmp4_or_webm(cur_group, cand_url)) {
+                        if (pending_type == 1 && cur_score > best_mux_score) {
+                            strcpy(best_mux_url, cand_url);
+                            best_mux_score = cur_score;
+                            best_mux_w = cur_w;
+                            best_mux_h = cur_h;
+                            best_mux_fps = cur_fps;
+                        } else if (pending_type == 2 && cur_score > best_dual_score) {
+                            strcpy(best_dual_url, cand_url);
+                            snprintf(best_audio_group, sizeof(best_audio_group), "%s", cur_group);
+                            best_dual_score = cur_score;
+                            best_dual_w = cur_w;
+                            best_dual_h = cur_h;
+                            best_dual_fps = cur_fps;
+                        }
                     }
                 }
                 pending_type = 0;
@@ -1392,15 +2018,23 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                         char aname[64] = {0};
                         char alang[24] = {0};
                         if (extract_attr_quoted(mline, "GROUP-ID=\"", gid, sizeof(gid)) == 0 &&
-                            extract_attr_quoted(mline, "URI=\"", auri, sizeof(auri)) == 0) {
+                            extract_attr_quoted(mline, "URI=\"", auri, sizeof(auri)) == 0 &&
+                            !is_incompatible_hls_fmp4_or_webm(gid, auri)) {
                             extract_attr_quoted(mline, "NAME=\"", aname, sizeof(aname));
                             extract_attr_quoted(mline, "LANGUAGE=\"", alang, sizeof(alang));
 
                             int group_rank = 0;
                             if (best_audio_group[0] != '\0' && strcmp(gid, best_audio_group) == 0) {
                                 group_rank = 2;
-                            } else if (strcmp(gid, "234") == 0) {
+                            } else if (strncmp(gid, "234", 3) == 0 || strncmp(gid, "233", 3) == 0) {
                                 group_rank = 1;
+                            }
+                            if (group_rank == 0 && best_audio_group[0] != '\0') {
+                                /* Ignorar grupos de audio ajenos al contenedor MPEG-TS seleccionado */
+                                free(mline);
+                                if (!eol) break;
+                                p = eol + 1;
+                                continue;
                             }
 
                             int is_def = (strstr(mline, "DEFAULT=YES") != NULL) ? 1 : 0;
@@ -1408,7 +2042,7 @@ static int pick_hls_variants(const char *manifest, unsigned int max_q,
                             int is_auto_dub = http_strcasestr_has(mline, "dubbed-auto") ? 1 : 0;
                             int is_dubbed = (!is_orig && http_strcasestr_has(mline, "dubbed")) ? 1 : 0;
 
-                            int ascore = group_rank * 500;
+                            int ascore = group_rank * 5000;
                             if (is_def) ascore += 2000;
                             if (is_orig) ascore += 1500;
                             if (strstr(mline, "AUTOSELECT=YES") != NULL) ascore += 200;
@@ -1647,6 +2281,77 @@ static long long parse_m3u8_media_sequence(const char *playlist)
     return strtoll(p + 22, NULL, 10);
 }
 
+#define LIVE_TAIL_WINDOW_MAX 24
+
+typedef struct {
+    long long base_seq;
+    int count;
+    int ring_start;
+    int target_dur;
+    int total_dvr_segs;
+    char urls[LIVE_TAIL_WINDOW_MAX][2048];
+} LiveSegWindow;
+
+static void parse_m3u8_live_window(const char *playlist, long long dropped_segs, LiveSegWindow *win)
+{
+    if (!win) return;
+    win->base_seq = dropped_segs;
+    win->count = 0;
+    win->ring_start = 0;
+    win->target_dur = 5;
+    win->total_dvr_segs = (dropped_segs > 0 && dropped_segs < 1000000LL) ? (int)dropped_segs : 0;
+    if (!playlist) return;
+
+    long long first_seq = dropped_segs;
+    const char *ms = strstr(playlist, "#EXT-X-MEDIA-SEQUENCE:");
+    if (ms) {
+        first_seq = strtoll(ms + 22, NULL, 10) + dropped_segs;
+    }
+    const char *td = strstr(playlist, "#EXT-X-TARGETDURATION:");
+    if (td) {
+        int val = (int)strtol(td + 22, NULL, 10);
+        if (val >= 1 && val <= 30) win->target_dur = val;
+    }
+
+    int total_urls = 0;
+    const char *p = playlist;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
+
+        if (len > 8 && len < 2048 && p[0] != '#' &&
+            (strncmp(p, "https://", 8) == 0 || strncmp(p, "http://", 7) == 0)) {
+            int slot = total_urls % LIVE_TAIL_WINDOW_MAX;
+            memcpy(win->urls[slot], p, len);
+            win->urls[slot][len] = '\0';
+            total_urls++;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+
+    win->total_dvr_segs += total_urls;
+    if (total_urls <= LIVE_TAIL_WINDOW_MAX) {
+        win->base_seq = first_seq;
+        win->count = total_urls;
+        win->ring_start = 0;
+    } else {
+        win->base_seq = first_seq + (long long)(total_urls - LIVE_TAIL_WINDOW_MAX);
+        win->count = LIVE_TAIL_WINDOW_MAX;
+        win->ring_start = total_urls % LIVE_TAIL_WINDOW_MAX;
+    }
+}
+
+static const char *live_window_get_url(const LiveSegWindow *win, long long seq)
+{
+    if (!win || win->count <= 0) return NULL;
+    long long rel = seq - win->base_seq;
+    if (rel < 0 || rel >= (long long)win->count) return NULL;
+    int slot = (win->ring_start + (int)rel) % LIVE_TAIL_WINDOW_MAX;
+    return win->urls[slot];
+}
+
 typedef struct {
     SceUID thread_id;
     SceUID req_sema;
@@ -1655,7 +2360,9 @@ typedef struct {
     const char *url;
     const char *ua;
     long timeout_sec;
+    int is_m3u8;
     CurlDynBufCtx buf;
+    CurlM3u8BufCtx pl_buf;
     int result;
 } HlsAudWorker;
 
@@ -1663,20 +2370,42 @@ static int hls_aud_worker_fn(SceSize args, void *argp)
 {
     (void)args;
     HlsAudWorker *w = *(HlsAudWorker **)argp;
-    CURL *acurl = curl_easy_init();
+    int cdn_slot = -1;
+    CURL *acurl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
+    /* Si este worker se uso para segmentos y tambien refresca .m3u8, separar el handle de
+     * manifest.googlevideo.com del handle de segmentos rr*.googlevideo.com. */
+    int pl_cdn_slot = -1;
+    CURL *pl_curl = NULL;
+    int used_for_seg = 0;
 
     while (1) {
         if (sceKernelWaitSema(w->req_sema, 1, NULL) < 0) break;
         if (w->quit) break;
         if (acurl && w->url && w->url[0]) {
-            w->result = curl_fetch_dyn_reuse(acurl, w->url, w->ua, &w->buf, w->timeout_sec);
+            if (w->is_m3u8) {
+                if (used_for_seg && !pl_curl) {
+                    pl_curl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE,
+                                                s_cdn_pool_mtx, &pl_cdn_slot);
+                }
+                CURL *use_pl = pl_curl ? pl_curl : acurl;
+                w->result = curl_fetch_m3u8_reuse(use_pl, w->url, w->ua, &w->pl_buf,
+                                                  w->timeout_sec, NULL, NULL);
+            } else {
+                used_for_seg = 1;
+                w->result = curl_fetch_dyn_reuse(acurl, w->url, w->ua, &w->buf, w->timeout_sec);
+            }
         } else {
             w->result = -1;
         }
         sceKernelSignalSema(w->done_sema, 1);
     }
 
-    if (acurl) curl_easy_cleanup(acurl);
+    if (pl_curl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, pl_curl, pl_cdn_slot);
+    }
+    if (acurl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, acurl, cdn_slot);
+    }
     return 0;
 }
 
@@ -1687,8 +2416,10 @@ static int hls_aud_worker_start(HlsAudWorker *w, const char *ua, volatile int *s
     w->req_sema = -1;
     w->done_sema = -1;
     w->ua = ua;
-    w->buf.max_cap = 2 * 1024 * 1024;
+    w->buf.max_cap = 4 * 1024 * 1024;
     w->buf.stop_flag = stop_flag;
+    w->pl_buf.max_cap = 16 * 1024 * 1024;
+    w->pl_buf.stop_flag = stop_flag;
 
     w->req_sema = sceKernelCreateSema("HlsAudReq", 0, 0, 1, NULL);
     w->done_sema = sceKernelCreateSema("HlsAudDone", 0, 0, 1, NULL);
@@ -1723,12 +2454,18 @@ static int hls_aud_worker_start(HlsAudWorker *w, const char *ua, volatile int *s
     return 0;
 }
 
-static void hls_aud_worker_submit(HlsAudWorker *w, const char *url, long timeout_sec)
+static void hls_aud_worker_submit_ex(HlsAudWorker *w, const char *url, long timeout_sec, int is_m3u8)
 {
     w->url = url;
     w->timeout_sec = timeout_sec;
+    w->is_m3u8 = is_m3u8;
     w->result = -1;
     sceKernelSignalSema(w->req_sema, 1);
+}
+
+static void hls_aud_worker_submit(HlsAudWorker *w, const char *url, long timeout_sec)
+{
+    hls_aud_worker_submit_ex(w, url, timeout_sec, 0);
 }
 
 static int hls_aud_worker_wait(HlsAudWorker *w)
@@ -1756,6 +2493,8 @@ static void hls_aud_worker_stop(HlsAudWorker *w)
     }
     free(w->buf.buf);
     w->buf.buf = NULL;
+    free(w->pl_buf.buf);
+    w->pl_buf.buf = NULL;
 }
 
 /* ============================================================================
@@ -1794,7 +2533,8 @@ static int hls_vid_worker_fn(SceSize args, void *argp)
 {
     (void)args;
     HlsVidPool *pool = *(HlsVidPool **)argp;
-    CURL *vcurl = curl_easy_init();
+    int cdn_slot = -1;
+    CURL *vcurl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
 
     while (1) {
         if (pool->quit || (pool->stop_flag && *(pool->stop_flag))) break;
@@ -1826,7 +2566,7 @@ static int hls_vid_worker_fn(SceSize args, void *argp)
             if (all_dispatched || pool->quit || (pool->stop_flag && *(pool->stop_flag))) {
                 break;
             }
-            SceUInt timeout = 50 * 1000;
+            SceUInt timeout = 25 * 1000;
             sceKernelWaitSema(pool->free_sema, 1, &timeout);
             continue;
         }
@@ -1840,7 +2580,7 @@ static int hls_vid_worker_fn(SceSize args, void *argp)
                                            &pool->slots[slot_i].buf, 20L, 0, speed_cap,
                                            &last_cerr, &last_http);
             for (int retry = 0; retry < 2 && vlen <= 0 && !pool->quit && !(pool->stop_flag && *(pool->stop_flag)); retry++) {
-                hls_sleep_interruptible(300, pool->stop_flag);
+                hls_sleep_interruptible(250, pool->stop_flag);
                 if (pool->quit || (pool->stop_flag && *(pool->stop_flag))) break;
                 /* Forzar conexion fresca en reintentos por si el CDN cerro un keep-alive inactivo */
                 vlen = curl_fetch_dyn_reuse_ex(vcurl, pool->v_segs[my_seg], pool->ua,
@@ -1860,7 +2600,9 @@ static int hls_vid_worker_fn(SceSize args, void *argp)
         sceKernelSignalSema(pool->done_sema, 1);
     }
 
-    if (vcurl) curl_easy_cleanup(vcurl);
+    if (vcurl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, vcurl, cdn_slot);
+    }
     return 0;
 }
 
@@ -1931,7 +2673,7 @@ static HlsVidPool *hls_vid_pool_start(char **v_segs, int total_segs, const char 
     for (int i = 0; i < target_workers; i++) {
         char tname[32];
         snprintf(tname, sizeof(tname), "VitaTubeHlsVid%d", i);
-        /* Fijar workers de descarga al Nucleo 2 para aislar Nucleo 0 (GXM 60fps) y Nucleo 1 (mpv) */
+        /* Fijar workers de descarga al Nucleo 2 con prioridad 172 (debajo de ao_vita de libmpv para evitar underruns) */
         SceUID tid = sceKernelCreateThread(tname, hls_vid_worker_fn,
                                            172, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
         if (tid < 0) {
@@ -1954,40 +2696,731 @@ static HlsVidPool *hls_vid_pool_start(char **v_segs, int total_segs, const char 
     return pool;
 }
 
-static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
-                                          const char *vid_pl_url, const char *aud_pl_url,
-                                          volatile int *stop_flag,
-                                          volatile unsigned int *bytes_downloaded)
+/* ============================================================================
+ * Pipeline asincrono continuo para Directos HLS en vivo (720p 60fps / DVR):
+ * - 1 hilo poller de playlists .m3u8 en segundo plano (cadencia adaptativa ~2.4s,
+ *   sin detener jamas la descarga de segmentos mientras refresca DVR de 3600+ segs).
+ * - 3 workers paralelos de segmentos de video + 1 worker continuo de audio con
+ *   hasta 4 conexiones TLS Keep-Alive por handle (absorbe 302 y multi-edge rr*).
+ * - Hilo principal dedicado exclusivamente a muxear en orden hacia el Ring RAM 24MB.
+ * ============================================================================ */
+#define LIVE_VID_WORKERS   3
+#define LIVE_URL_QUEUE_CAP 32
+#define LIVE_DATA_SLOTS    8
+
+typedef struct {
+    long long seq;
+    char v_url[2048];
+    char a_url[2048];
+} LiveUrlEntry;
+
+typedef struct {
+    int v_q_idx;
+    int a_q_idx;
+    volatile int v_state; /* 0=LIBRE, 1=DESCARGANDO, 2=LISTO, 3=ERROR */
+    volatile int a_state; /* 0=LIBRE, 1=DESCARGANDO, 2=LISTO, 3=ERROR */
+    int vlen;
+    int alen;
+    CurlDynBufCtx v_buf;
+    CurlDynBufCtx a_buf;
+} LiveDataSlot;
+
+typedef struct {
+    SceUID mutex;
+    SceUID vid_sema;
+    SceUID aud_sema;
+    SceUID mux_sema;
+    SceUID pl_sema;
+    SceUID vid_threads[LIVE_VID_WORKERS];
+    int vid_worker_count;
+    SceUID aud_thread;
+    SceUID pl_thread;
+
+    volatile int quit;
+    volatile int pl_finished;
+    volatile int pl_waiting_space;
+    volatile int *stop_flag;
+
+    const char *ua;
+    const char *vid_pl_url;
+    const char *aud_pl_url;
+    int has_dual_audio;
+    CURL *v_pl_curl;
+    HlsAudWorker *aud_pl_w;
+    CurlM3u8BufCtx *v_pl_buf;
+    CurlM3u8BufCtx fallback_a_pl_buf;
+
+    int target_dur;
+    int init_back;
+    int init_queued;
+    long long last_queued_seq;
+    int produce_idx;
+    int next_vid_idx;
+    int next_aud_idx;
+    int consume_idx;
+
+    LiveSegWindow v_win;
+    LiveSegWindow a_win;
+    LiveUrlEntry uqueue[LIVE_URL_QUEUE_CAP];
+    LiveDataSlot dslots[LIVE_DATA_SLOTS];
+} LiveMuxPipeline;
+
+static void live_pipe_wait_ms(LiveMuxPipeline *pipe, int total_ms)
+{
+    if (!pipe || total_ms <= 0) return;
+    SceUInt64 start_us = sceKernelGetProcessTimeWide();
+    SceUInt64 target_us = (SceUInt64)total_ms * 1000ULL;
+    while (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+        SceUInt64 elapsed_us = sceKernelGetProcessTimeWide() - start_us;
+        if (elapsed_us >= target_us) break;
+        SceUInt64 rem_us = target_us - elapsed_us;
+        SceUInt slice_us = (rem_us > 100000ULL) ? 100000U : (SceUInt)rem_us;
+        if (pipe->pl_sema >= 0) {
+            if (sceKernelWaitSema(pipe->pl_sema, 1, &slice_us) >= 0) {
+                break;
+            }
+        } else {
+            sceKernelDelayThread(slice_us);
+        }
+    }
+}
+
+static int live_pipeline_enqueue_locked(LiveMuxPipeline *pipe)
+{
+    if (!pipe || pipe->v_win.count <= 0) return 0;
+
+    long long v_end = pipe->v_win.base_seq + (long long)pipe->v_win.count - 1;
+    int has_a = (pipe->has_dual_audio && pipe->a_win.count > 0);
+    long long a_end = has_a ? (pipe->a_win.base_seq + (long long)pipe->a_win.count - 1) : v_end;
+    long long seq_diff = (v_end >= a_end) ? (v_end - a_end) : (a_end - v_end);
+    int same_epoch = (!has_a || seq_diff <= (long long)LIVE_TAIL_WINDOW_MAX);
+    long long live_end = (has_a && same_epoch && a_end < v_end) ? a_end : v_end;
+
+    if (pipe->last_queued_seq < 0) {
+        pipe->last_queued_seq = live_end - (long long)pipe->init_back;
+        if (pipe->last_queued_seq < pipe->v_win.base_seq - 1) {
+            pipe->last_queued_seq = pipe->v_win.base_seq - 1;
+        }
+    } else if (pipe->last_queued_seq < pipe->v_win.base_seq - 1) {
+        int catchup = s_high_bitrate_stream ? 6 : 5;
+        if (catchup > pipe->v_win.count) catchup = pipe->v_win.count;
+        pipe->last_queued_seq = live_end - (long long)catchup;
+        if (pipe->last_queued_seq < pipe->v_win.base_seq - 1) {
+            pipe->last_queued_seq = pipe->v_win.base_seq - 1;
+        }
+    }
+
+    int added = 0;
+    for (long long seq = pipe->last_queued_seq + 1; seq <= live_end; seq++) {
+        if ((pipe->produce_idx - pipe->consume_idx) >= (LIVE_URL_QUEUE_CAP - 1)) {
+            break;
+        }
+        const char *v_url = live_window_get_url(&pipe->v_win, seq);
+        if (!v_url) continue;
+
+        const char *a_url = NULL;
+        if (has_a) {
+            long long a_seq = same_epoch ? seq : (a_end - (v_end - seq));
+            a_url = live_window_get_url(&pipe->a_win, a_seq);
+        }
+
+        LiveUrlEntry *ue = &pipe->uqueue[pipe->produce_idx % LIVE_URL_QUEUE_CAP];
+        ue->seq = seq;
+        snprintf(ue->v_url, sizeof(ue->v_url), "%s", v_url);
+        if (a_url) {
+            snprintf(ue->a_url, sizeof(ue->a_url), "%s", a_url);
+        } else {
+            ue->a_url[0] = '\0';
+        }
+        pipe->produce_idx++;
+        pipe->last_queued_seq = seq;
+        added++;
+    }
+    return added;
+}
+
+static int live_vid_worker_fn(SceSize args, void *argp)
+{
+    (void)args;
+    LiveMuxPipeline *pipe = *(LiveMuxPipeline **)argp;
+    int cdn_slot = -1;
+    CURL *vcurl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
+
+    while (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+        int my_idx = -1;
+        int slot_i = -1;
+        long long my_seq = -1;
+        const char *my_url = NULL;
+        int done_all = 0;
+
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        if (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+            if (pipe->next_vid_idx < pipe->produce_idx &&
+                (pipe->next_vid_idx - pipe->consume_idx) < LIVE_DATA_SLOTS) {
+                int cand = pipe->next_vid_idx;
+                int si = cand % LIVE_DATA_SLOTS;
+                if (pipe->dslots[si].v_state == 0) {
+                    pipe->next_vid_idx++;
+                    pipe->dslots[si].v_q_idx = cand;
+                    pipe->dslots[si].v_state = 1;
+                    pipe->dslots[si].vlen = 0;
+                    my_idx = cand;
+                    slot_i = si;
+                    my_seq = pipe->uqueue[cand % LIVE_URL_QUEUE_CAP].seq;
+                    my_url = pipe->uqueue[cand % LIVE_URL_QUEUE_CAP].v_url;
+                }
+            }
+        }
+        done_all = (pipe->pl_finished && pipe->next_vid_idx >= pipe->produce_idx);
+        if (my_idx < 0 && !done_all && pipe->vid_sema >= 0) {
+            while (sceKernelPollSema(pipe->vid_sema, 1) >= 0) {}
+        }
+        sceKernelUnlockMutex(pipe->mutex, 1);
+
+        if (my_idx < 0) {
+            if (done_all || pipe->quit || (pipe->stop_flag && *(pipe->stop_flag))) {
+                break;
+            }
+            SceUInt wait_us = 30 * 1000;
+            sceKernelWaitSema(pipe->vid_sema, 1, &wait_us);
+            continue;
+        }
+
+        int vlen = -1;
+        int last_cerr = 0;
+        long last_http = 0;
+        if (vcurl && my_url && my_url[0]) {
+            vlen = curl_fetch_dyn_reuse_ex(vcurl, my_url, pipe->ua,
+                                           &pipe->dslots[slot_i].v_buf, 12L, 0, 0,
+                                           &last_cerr, &last_http);
+            for (int retry = 0; retry < 2 && vlen <= 0 && !pipe->quit &&
+                 (!pipe->stop_flag || !(*(pipe->stop_flag))); retry++) {
+                hls_sleep_interruptible(150, pipe->stop_flag);
+                if (pipe->quit || (pipe->stop_flag && *(pipe->stop_flag))) break;
+                vlen = curl_fetch_dyn_reuse_ex(vcurl, my_url, pipe->ua,
+                                               &pipe->dslots[slot_i].v_buf, 12L, 1, 0,
+                                               &last_cerr, &last_http);
+            }
+            if (vlen <= 0 && !pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+                vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo seg live video seq=%lld (curl=%d http=%ld)",
+                       my_seq, last_cerr, last_http);
+            }
+        }
+
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        pipe->dslots[slot_i].vlen = vlen;
+        pipe->dslots[slot_i].v_state = (vlen > 0) ? 2 : 3;
+        sceKernelUnlockMutex(pipe->mutex, 1);
+        sceKernelSignalSema(pipe->mux_sema, 1);
+    }
+
+    if (vcurl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, vcurl, cdn_slot);
+    }
+    return 0;
+}
+
+static int live_aud_worker_fn(SceSize args, void *argp)
+{
+    (void)args;
+    LiveMuxPipeline *pipe = *(LiveMuxPipeline **)argp;
+    int cdn_slot = -1;
+    CURL *acurl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
+
+    while (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+        int my_idx = -1;
+        int slot_i = -1;
+        const char *my_url = NULL;
+        int done_all = 0;
+
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        if (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+            if (pipe->next_aud_idx < pipe->produce_idx &&
+                (pipe->next_aud_idx - pipe->consume_idx) < LIVE_DATA_SLOTS) {
+                int cand = pipe->next_aud_idx;
+                int si = cand % LIVE_DATA_SLOTS;
+                if (pipe->dslots[si].a_state == 0) {
+                    pipe->next_aud_idx++;
+                    pipe->dslots[si].a_q_idx = cand;
+                    pipe->dslots[si].a_state = 1;
+                    pipe->dslots[si].alen = 0;
+                    my_idx = cand;
+                    slot_i = si;
+                    my_url = pipe->uqueue[cand % LIVE_URL_QUEUE_CAP].a_url;
+                }
+            }
+        }
+        done_all = (pipe->pl_finished && pipe->next_aud_idx >= pipe->produce_idx);
+        if (my_idx < 0 && !done_all && pipe->aud_sema >= 0) {
+            while (sceKernelPollSema(pipe->aud_sema, 1) >= 0) {}
+        }
+        sceKernelUnlockMutex(pipe->mutex, 1);
+
+        if (my_idx < 0) {
+            if (done_all || pipe->quit || (pipe->stop_flag && *(pipe->stop_flag))) {
+                break;
+            }
+            SceUInt wait_us = 30 * 1000;
+            sceKernelWaitSema(pipe->aud_sema, 1, &wait_us);
+            continue;
+        }
+
+        int alen = 0;
+        int has_url = (my_url && my_url[0] != '\0');
+        if (has_url && acurl) {
+            alen = curl_fetch_dyn_reuse_ex(acurl, my_url, pipe->ua,
+                                           &pipe->dslots[slot_i].a_buf, 10L, 0, 0,
+                                           NULL, NULL);
+            for (int retry = 0; retry < 2 && alen <= 0 && !pipe->quit &&
+                 (!pipe->stop_flag || !(*(pipe->stop_flag))); retry++) {
+                hls_sleep_interruptible(120, pipe->stop_flag);
+                if (pipe->quit || (pipe->stop_flag && *(pipe->stop_flag))) break;
+                alen = curl_fetch_dyn_reuse_ex(acurl, my_url, pipe->ua,
+                                               &pipe->dslots[slot_i].a_buf, 10L, 1, 0,
+                                               NULL, NULL);
+            }
+        }
+
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        pipe->dslots[slot_i].alen = alen;
+        pipe->dslots[slot_i].a_state = (!has_url || alen > 0) ? 2 : 3;
+        sceKernelUnlockMutex(pipe->mutex, 1);
+        sceKernelSignalSema(pipe->mux_sema, 1);
+    }
+
+    if (acurl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, acurl, cdn_slot);
+    }
+    return 0;
+}
+
+static int live_pl_poller_fn(SceSize args, void *argp)
+{
+    (void)args;
+    LiveMuxPipeline *pipe = *(LiveMuxPipeline **)argp;
+    int consecutive_err = 0;
+
+    /* Dejar el 100% del ancho de banda Wi-Fi libre durante los primeros ~1.8s
+     * para que los 3 workers de video carguen el buffer inicial en <1s. */
+    int init_delay_ms = (pipe->init_queued <= 3)
+        ? 500
+        : ((pipe->target_dur <= 1) ? 1800 : 2200);
+    live_pipe_wait_ms(pipe, init_delay_ms);
+
+    while (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag)))) {
+        int wait_space = 0;
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        if ((pipe->produce_idx - pipe->consume_idx) >= (LIVE_URL_QUEUE_CAP - 4)) {
+            pipe->pl_waiting_space = 1;
+            wait_space = 1;
+            if (pipe->pl_sema >= 0) {
+                while (sceKernelPollSema(pipe->pl_sema, 1) >= 0) {}
+            }
+        }
+        sceKernelUnlockMutex(pipe->mutex, 1);
+
+        if (wait_space) {
+            live_pipe_wait_ms(pipe, 250);
+            continue;
+        }
+
+        SceUInt64 poll_t0 = sceKernelGetProcessTimeWide();
+        int aud_submitted = 0;
+        if (pipe->has_dual_audio && pipe->aud_pl_w && pipe->aud_pl_url) {
+            hls_aud_worker_submit_ex(pipe->aud_pl_w, pipe->aud_pl_url, 12L, 1);
+            aud_submitted = 1;
+        }
+
+        int vpl_ok = (curl_fetch_m3u8_reuse(pipe->v_pl_curl, pipe->vid_pl_url, pipe->ua,
+                                            pipe->v_pl_buf, 12L, NULL, NULL) > 0);
+        int apl_ok = 0;
+        const CurlM3u8BufCtx *use_a_buf = NULL;
+        if (aud_submitted) {
+            apl_ok = (hls_aud_worker_wait(pipe->aud_pl_w) > 0);
+            if (apl_ok) use_a_buf = &pipe->aud_pl_w->pl_buf;
+        } else if (vpl_ok && pipe->has_dual_audio && pipe->aud_pl_url &&
+                   (!pipe->quit && (!pipe->stop_flag || !(*(pipe->stop_flag))))) {
+            apl_ok = (curl_fetch_m3u8_reuse(pipe->v_pl_curl, pipe->aud_pl_url, pipe->ua,
+                                            &pipe->fallback_a_pl_buf, 12L, NULL, NULL) > 0);
+            if (apl_ok) use_a_buf = &pipe->fallback_a_pl_buf;
+        }
+
+        if (pipe->quit || (pipe->stop_flag && *(pipe->stop_flag))) break;
+
+        if (!vpl_ok) {
+            consecutive_err++;
+            if (consecutive_err >= 5) {
+                vt_log(VT_LOG_WARN, "[HTTP-HLS] Error persistente al refrescar playlist live (%d)",
+                       consecutive_err);
+                break;
+            }
+            live_pipe_wait_ms(pipe, 550);
+            continue;
+        }
+        consecutive_err = 0;
+
+        int is_endlist = (strstr((const char *)pipe->v_pl_buf->buf, "#EXT-X-ENDLIST") != NULL);
+        parse_m3u8_live_window((const char *)pipe->v_pl_buf->buf,
+                               pipe->v_pl_buf->dropped_segs, &pipe->v_win);
+        if (pipe->has_dual_audio && apl_ok && use_a_buf && use_a_buf->buf) {
+            parse_m3u8_live_window((const char *)use_a_buf->buf,
+                                   use_a_buf->dropped_segs, &pipe->a_win);
+        }
+
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        if (pipe->v_win.target_dur >= 1) {
+            pipe->target_dur = pipe->v_win.target_dur;
+        }
+        int added = live_pipeline_enqueue_locked(pipe);
+        int queued_ahead = pipe->produce_idx - pipe->consume_idx;
+        if (is_endlist) {
+            pipe->pl_finished = 1;
+        }
+        sceKernelUnlockMutex(pipe->mutex, 1);
+
+        if (added > 0) {
+            sceKernelSignalSema(pipe->vid_sema, LIVE_VID_WORKERS);
+            if (pipe->has_dual_audio && pipe->aud_sema >= 0) {
+                sceKernelSignalSema(pipe->aud_sema, 1);
+            }
+        }
+        if (is_endlist) break;
+
+        int elapsed_ms = (int)((sceKernelGetProcessTimeWide() - poll_t0) / 1000ULL);
+        int td = (pipe->target_dur >= 1) ? pipe->target_dur : 1;
+        int target_cycle_ms;
+        if (td <= 1) {
+            /* Refrescar cada ~2.4s (agrupando 2-3 segmentos nuevos por poll) reduce ~70% el trafico .m3u8 DVR */
+            target_cycle_ms = (queued_ahead >= 4) ? 2400 : ((added == 0) ? 900 : 1650);
+        } else if (td == 2) {
+            target_cycle_ms = (queued_ahead >= 3) ? 2800 : ((added == 0) ? 1000 : 2000);
+        } else {
+            target_cycle_ms = (added == 0) ? 1200 : (td * 900);
+        }
+        int sleep_ms = target_cycle_ms - elapsed_ms;
+        if (sleep_ms < 250) sleep_ms = 250;
+        live_pipe_wait_ms(pipe, sleep_ms);
+    }
+
+    sceKernelLockMutex(pipe->mutex, 1, NULL);
+    pipe->pl_finished = 1;
+    sceKernelUnlockMutex(pipe->mutex, 1);
+    if (pipe->vid_sema >= 0) sceKernelSignalSema(pipe->vid_sema, LIVE_VID_WORKERS);
+    if (pipe->aud_sema >= 0) sceKernelSignalSema(pipe->aud_sema, 1);
+    if (pipe->mux_sema >= 0) sceKernelSignalSema(pipe->mux_sema, 1);
+    return 0;
+}
+
+static void live_mux_pipeline_destroy(LiveMuxPipeline *pipe)
+{
+    if (!pipe) return;
+    pipe->quit = 1;
+    if (pipe->pl_sema >= 0) sceKernelSignalSema(pipe->pl_sema, 1);
+    if (pipe->vid_sema >= 0) sceKernelSignalSema(pipe->vid_sema, LIVE_VID_WORKERS);
+    if (pipe->aud_sema >= 0) sceKernelSignalSema(pipe->aud_sema, 1);
+    if (pipe->mux_sema >= 0) sceKernelSignalSema(pipe->mux_sema, 1);
+
+    if (pipe->pl_thread >= 0) {
+        sceKernelWaitThreadEnd(pipe->pl_thread, NULL, NULL);
+        sceKernelDeleteThread(pipe->pl_thread);
+        pipe->pl_thread = -1;
+    }
+    for (int i = 0; i < pipe->vid_worker_count; i++) {
+        if (pipe->vid_threads[i] >= 0) {
+            sceKernelWaitThreadEnd(pipe->vid_threads[i], NULL, NULL);
+            sceKernelDeleteThread(pipe->vid_threads[i]);
+            pipe->vid_threads[i] = -1;
+        }
+    }
+    if (pipe->aud_thread >= 0) {
+        sceKernelWaitThreadEnd(pipe->aud_thread, NULL, NULL);
+        sceKernelDeleteThread(pipe->aud_thread);
+        pipe->aud_thread = -1;
+    }
+
+    if (pipe->pl_sema >= 0) sceKernelDeleteSema(pipe->pl_sema);
+    if (pipe->mux_sema >= 0) sceKernelDeleteSema(pipe->mux_sema);
+    if (pipe->aud_sema >= 0) sceKernelDeleteSema(pipe->aud_sema);
+    if (pipe->vid_sema >= 0) sceKernelDeleteSema(pipe->vid_sema);
+    if (pipe->mutex >= 0) sceKernelDeleteMutex(pipe->mutex);
+
+    free(pipe->fallback_a_pl_buf.buf);
+    for (int s = 0; s < LIVE_DATA_SLOTS; s++) {
+        free(pipe->dslots[s].v_buf.buf);
+        free(pipe->dslots[s].a_buf.buf);
+    }
+    free(pipe);
+}
+
+static uint64_t http_download_live_pipeline(CURL *v_pl_curl, HlsAudWorker *aud_pl_w,
+                                            SimpleTsMuxer *mux,
+                                            HttpStreamWriteFn write_fn, void *write_userp,
+                                            const char *ua,
+                                            const char *vid_pl_url, const char *aud_pl_url,
+                                            CurlM3u8BufCtx *v_pl_buf,
+                                            const CurlM3u8BufCtx *init_a_pl_buf,
+                                            volatile int *stop_flag,
+                                            volatile unsigned int *bytes_downloaded)
+{
+    LiveMuxPipeline *pipe = (LiveMuxPipeline *)calloc(1, sizeof(LiveMuxPipeline));
+    if (!pipe) return 0;
+
+    pipe->mutex = -1;
+    pipe->vid_sema = -1;
+    pipe->aud_sema = -1;
+    pipe->mux_sema = -1;
+    pipe->pl_sema = -1;
+    for (int i = 0; i < LIVE_VID_WORKERS; i++) pipe->vid_threads[i] = -1;
+    pipe->aud_thread = -1;
+    pipe->pl_thread = -1;
+
+    pipe->ua = ua;
+    pipe->vid_pl_url = vid_pl_url;
+    pipe->aud_pl_url = aud_pl_url;
+    pipe->has_dual_audio = (mux != NULL && aud_pl_url != NULL && aud_pl_url[0] != '\0') ? 1 : 0;
+    pipe->v_pl_curl = v_pl_curl;
+    pipe->aud_pl_w = aud_pl_w;
+    pipe->v_pl_buf = v_pl_buf;
+    pipe->stop_flag = stop_flag;
+    pipe->last_queued_seq = -1;
+    pipe->fallback_a_pl_buf.max_cap = 16 * 1024 * 1024;
+    pipe->fallback_a_pl_buf.stop_flag = stop_flag;
+
+    for (int s = 0; s < LIVE_DATA_SLOTS; s++) {
+        pipe->dslots[s].v_q_idx = -1;
+        pipe->dslots[s].a_q_idx = -1;
+        pipe->dslots[s].v_buf.max_cap = 6 * 1024 * 1024;
+        pipe->dslots[s].v_buf.stop_flag = stop_flag;
+        pipe->dslots[s].a_buf.max_cap = 2 * 1024 * 1024;
+        pipe->dslots[s].a_buf.stop_flag = stop_flag;
+    }
+
+    parse_m3u8_live_window((const char *)v_pl_buf->buf, v_pl_buf->dropped_segs, &pipe->v_win);
+    if (pipe->has_dual_audio) {
+        if (init_a_pl_buf && init_a_pl_buf->buf) {
+            parse_m3u8_live_window((const char *)init_a_pl_buf->buf,
+                                   init_a_pl_buf->dropped_segs, &pipe->a_win);
+        } else if (curl_fetch_m3u8_reuse(v_pl_curl, aud_pl_url, ua,
+                                         &pipe->fallback_a_pl_buf, 15L, NULL, NULL) > 0) {
+            parse_m3u8_live_window((const char *)pipe->fallback_a_pl_buf.buf,
+                                   pipe->fallback_a_pl_buf.dropped_segs, &pipe->a_win);
+        }
+    }
+
+    int td = (pipe->v_win.target_dur >= 1) ? pipe->v_win.target_dur : 1;
+    pipe->target_dur = td;
+    int init_back = s_high_bitrate_stream
+        ? ((td <= 1) ? 12 : ((td == 2) ? 7 : 5))
+        : ((td <= 1) ? 10 : ((td == 2) ? 6 : ((td <= 3) ? 5 : 4)));
+    if (init_back > pipe->v_win.count) init_back = pipe->v_win.count;
+    if (init_back < 3 && pipe->v_win.count >= 3) init_back = 3;
+    pipe->init_back = init_back;
+
+    pipe->init_queued = live_pipeline_enqueue_locked(pipe);
+    long long first_seq = (pipe->init_queued > 0) ? pipe->uqueue[0].seq : 0;
+
+    pipe->mutex = sceKernelCreateMutex("LiveMuxMtx", 0, 0, NULL);
+    pipe->vid_sema = sceKernelCreateSema("LiveVidSem", 0, LIVE_VID_WORKERS, 1024, NULL);
+    pipe->aud_sema = sceKernelCreateSema("LiveAudSem", 0, 1, 1024, NULL);
+    pipe->mux_sema = sceKernelCreateSema("LiveOutSem", 0, 0, 1024, NULL);
+    pipe->pl_sema  = sceKernelCreateSema("LivePlSem",  0, 0, 64, NULL);
+    if (pipe->mutex < 0 || pipe->vid_sema < 0 || pipe->aud_sema < 0 ||
+        pipe->mux_sema < 0 || pipe->pl_sema < 0) {
+        live_mux_pipeline_destroy(pipe);
+        return 0;
+    }
+
+    LiveMuxPipeline *ptr = pipe;
+    for (int i = 0; i < LIVE_VID_WORKERS; i++) {
+        char tname[32];
+        snprintf(tname, sizeof(tname), "VitaTubeLiveV%d", i);
+        SceUID tid = sceKernelCreateThread(tname, live_vid_worker_fn,
+                                           172, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (tid < 0) {
+            tid = sceKernelCreateThread(tname, live_vid_worker_fn, 172, 128 * 1024, 0, 0, NULL);
+        }
+        if (tid < 0) break;
+        if (sceKernelStartThread(tid, sizeof(ptr), &ptr) < 0) {
+            sceKernelDeleteThread(tid);
+            break;
+        }
+        pipe->vid_threads[pipe->vid_worker_count++] = tid;
+    }
+
+    if (pipe->has_dual_audio) {
+        pipe->aud_thread = sceKernelCreateThread("VitaTubeLiveA0", live_aud_worker_fn,
+                                                 172, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (pipe->aud_thread < 0) {
+            pipe->aud_thread = sceKernelCreateThread("VitaTubeLiveA0", live_aud_worker_fn,
+                                                     172, 128 * 1024, 0, 0, NULL);
+        }
+        if (pipe->aud_thread >= 0 &&
+            sceKernelStartThread(pipe->aud_thread, sizeof(ptr), &ptr) < 0) {
+            sceKernelDeleteThread(pipe->aud_thread);
+            pipe->aud_thread = -1;
+        }
+    }
+
+    pipe->pl_thread = sceKernelCreateThread("VitaTubeLivePl", live_pl_poller_fn,
+                                            176, 128 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (pipe->pl_thread < 0) {
+        pipe->pl_thread = sceKernelCreateThread("VitaTubeLivePl", live_pl_poller_fn,
+                                                176, 128 * 1024, 0, 0, NULL);
+    }
+    if (pipe->pl_thread >= 0 &&
+        sceKernelStartThread(pipe->pl_thread, sizeof(ptr), &ptr) < 0) {
+        sceKernelDeleteThread(pipe->pl_thread);
+        pipe->pl_thread = -1;
+    }
+
+    if (pipe->vid_worker_count == 0 || pipe->pl_thread < 0 ||
+        (pipe->has_dual_audio && pipe->aud_thread < 0)) {
+        live_mux_pipeline_destroy(pipe);
+        return 0;
+    }
+
+    vt_log(VT_LOG_INFO,
+           "[HTTP-HLS] Directo pipeline listo: colchon=%ds (seq=%lld..%lld, td=%ds, dvr=%d, vid_hilos=%d, aud_hilo=%d)",
+           pipe->init_queued * td, first_seq, pipe->last_queued_seq, td,
+           pipe->v_win.total_dvr_segs, pipe->vid_worker_count, pipe->has_dual_audio);
+
+    SceUInt64 dl_start_us = sceKernelGetProcessTimeWide();
+    uint64_t total_written = 0;
+    int consecutive_seg_err = 0;
+
+    while (!stop_flag || !(*stop_flag)) {
+        int idx = pipe->consume_idx;
+        int si = idx % LIVE_DATA_SLOTS;
+        int v_state = 0;
+        int a_state = 0;
+        int vlen = 0;
+        int alen = 0;
+        int finished_stream = 0;
+
+        while (!stop_flag || !(*stop_flag)) {
+            sceKernelLockMutex(pipe->mutex, 1, NULL);
+            int v_ready = (pipe->dslots[si].v_q_idx == idx && pipe->dslots[si].v_state >= 2);
+            int a_ready = (!pipe->has_dual_audio ||
+                           (pipe->dslots[si].a_q_idx == idx && pipe->dslots[si].a_state >= 2));
+            if (v_ready && a_ready) {
+                v_state = pipe->dslots[si].v_state;
+                a_state = pipe->has_dual_audio ? pipe->dslots[si].a_state : 2;
+                vlen = pipe->dslots[si].vlen;
+                alen = pipe->dslots[si].alen;
+                sceKernelUnlockMutex(pipe->mutex, 1);
+                break;
+            }
+            if (pipe->pl_finished && idx >= pipe->produce_idx) {
+                finished_stream = 1;
+                sceKernelUnlockMutex(pipe->mutex, 1);
+                break;
+            }
+            while (sceKernelPollSema(pipe->mux_sema, 1) >= 0) {}
+            sceKernelUnlockMutex(pipe->mutex, 1);
+
+            SceUInt wait_us = 25 * 1000;
+            sceKernelWaitSema(pipe->mux_sema, 1, &wait_us);
+        }
+
+        if ((stop_flag && *stop_flag) || finished_stream) break;
+
+        if (v_state == 2 && vlen > 0) {
+            consecutive_seg_err = 0;
+            size_t w = 0;
+            if (mux) {
+                const uint8_t *a_ptr = (pipe->has_dual_audio && a_state == 2 && alen > 0)
+                    ? pipe->dslots[si].a_buf.buf : NULL;
+                size_t a_sz = a_ptr ? (size_t)alen : 0;
+                w = mux_write_interleaved_segment(mux, write_fn, write_userp,
+                                                  pipe->dslots[si].v_buf.buf, (size_t)vlen,
+                                                  a_ptr, a_sz, 1);
+            } else {
+                w = write_fn(write_userp, pipe->dslots[si].v_buf.buf, (size_t)vlen, 1);
+            }
+            if (w > 0) {
+                total_written += (uint64_t)w;
+                if (bytes_downloaded) {
+                    *bytes_downloaded = (total_written > 0xFFFFFF00ULL)
+                        ? 0xFFFFFF00U : (unsigned int)total_written;
+                }
+            }
+            if (idx == 2 || (pipe->init_queued > 3 && idx == pipe->init_queued - 1)) {
+                SceUInt64 elapsed_us = sceKernelGetProcessTimeWide() - dl_start_us;
+                unsigned int kbps = (elapsed_us > 1000)
+                    ? (unsigned int)((total_written * 1000ULL) / (elapsed_us / 1000ULL) / 1024ULL)
+                    : 0;
+                vt_log(VT_LOG_INFO, "[HTTP-HLS] Directo buffer: seg %d/%d | %u KB | vel=%u KB/s",
+                       idx + 1, pipe->init_queued, (unsigned int)(total_written / 1024ULL), kbps);
+            }
+        } else {
+            consecutive_seg_err++;
+            vt_log(VT_LOG_WARN, "[HTTP-HLS] Saltando seg live fallido idx=%d (%d seguidos)",
+                   idx, consecutive_seg_err);
+        }
+
+        int wake_pl = 0;
+        sceKernelLockMutex(pipe->mutex, 1, NULL);
+        pipe->dslots[si].v_state = 0;
+        pipe->dslots[si].a_state = 0;
+        pipe->dslots[si].v_q_idx = -1;
+        pipe->dslots[si].a_q_idx = -1;
+        pipe->consume_idx = idx + 1;
+        wake_pl = pipe->pl_waiting_space;
+        pipe->pl_waiting_space = 0;
+        sceKernelUnlockMutex(pipe->mutex, 1);
+
+        sceKernelSignalSema(pipe->vid_sema, LIVE_VID_WORKERS);
+        if (pipe->has_dual_audio) sceKernelSignalSema(pipe->aud_sema, 1);
+        if (wake_pl) sceKernelSignalSema(pipe->pl_sema, 1);
+
+        if (consecutive_seg_err >= 6) break;
+    }
+
+    vt_log(VT_LOG_INFO, "[HTTP-HLS] Sesion live pipeline finalizada (%llu bytes)",
+           (unsigned long long)total_written);
+    live_mux_pipeline_destroy(pipe);
+    return total_written;
+}
+
+static int http_download_stream_hls_vod_mux(CURL *curl, HttpStreamWriteFn write_fn, void *write_userp,
+                                            const char *ua,
+                                            const char *vid_pl_url, const char *aud_pl_url,
+                                            volatile int *stop_flag,
+                                            volatile unsigned int *bytes_downloaded)
 {
     /* Iniciar hilo paralelo de audio con su propia conexion TLS keep-alive */
     HlsAudWorker aud_w;
     int has_aud_worker = (hls_aud_worker_start(&aud_w, ua, stop_flag) == 0);
 
-    /* Descargar playlists de video y audio EN PARALELO */
+    /* Descargar playlists de video y audio EN PARALELO (con gzip + ventana movil para directos DVR largos) */
     if (has_aud_worker) {
-        hls_aud_worker_submit(&aud_w, aud_pl_url, 20L);
+        hls_aud_worker_submit_ex(&aud_w, aud_pl_url, 25L, 1);
     }
-    CurlDynBufCtx pl_buf = { NULL, 0, 0, 2 * 1024 * 1024, stop_flag };
-    int vpl_ok = (curl_fetch_dyn_reuse(curl, vid_pl_url, ua, &pl_buf, 20L) > 0);
+    CurlM3u8BufCtx pl_buf = { NULL, 0, 0, 16 * 1024 * 1024, 0, 0, 0, stop_flag };
+    int vpl_cerr = 0;
+    long vpl_http = 0;
+    int vpl_ok = (curl_fetch_m3u8_reuse(curl, vid_pl_url, ua, &pl_buf, 25L, &vpl_cerr, &vpl_http) > 0);
     int apl_ok = 0;
     if (has_aud_worker) {
         apl_ok = (hls_aud_worker_wait(&aud_w) > 0);
     }
 
     if (!vpl_ok) {
-        vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo al obtener playlist de video");
+        vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo al obtener playlist de video (curl=%d http=%ld)",
+               vpl_cerr, vpl_http);
         free(pl_buf.buf);
         hls_aud_worker_stop(&aud_w);
         return 0;
     }
 
-    int is_vod = (strstr((const char *)pl_buf.buf, "#EXT-X-ENDLIST") != NULL);
+    int is_vod = (pl_buf.is_vod_playlist || strstr((const char *)pl_buf.buf, "#EXT-X-ENDLIST") != NULL);
+    s_is_live_stream = is_vod ? 0 : 1;
 
     CurlDynBufCtx v_buf = { NULL, 0, 0, 4 * 1024 * 1024, stop_flag };
     CurlDynBufCtx a_buf_fallback = { NULL, 0, 0, 2 * 1024 * 1024, stop_flag };
     SimpleTsMuxer mux;
     memset(&mux, 0, sizeof(mux));
-    unsigned int total_written = 0;
+    uint64_t total_written = 0;
 
     if (is_vod) {
         /* VOD / Short: descargar segmentos de video y audio EN PARALELO del segmento 0 al final */
@@ -1997,9 +3430,13 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
 
         char **a_segs = NULL;
         int a_count = 0;
-        if (has_aud_worker && apl_ok && aud_w.buf.buf) {
-            parse_m3u8_segment_list((const char *)aud_w.buf.buf, &a_segs, &a_count);
-        } else if (!has_aud_worker && curl_fetch_dyn_reuse(curl, aud_pl_url, ua, &pl_buf, 20L) > 0) {
+        if (has_aud_worker && apl_ok && aud_w.pl_buf.buf) {
+            parse_m3u8_segment_list((const char *)aud_w.pl_buf.buf, &a_segs, &a_count);
+            free(aud_w.pl_buf.buf);
+            aud_w.pl_buf.buf = NULL;
+            aud_w.pl_buf.cap = 0;
+        } else if (!has_aud_worker &&
+                   curl_fetch_m3u8_reuse(curl, aud_pl_url, ua, &pl_buf, 25L, NULL, NULL) > 0) {
             parse_m3u8_segment_list((const char *)pl_buf.buf, &a_segs, &a_count);
         }
         free(pl_buf.buf);
@@ -2036,7 +3473,7 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
                         break;
                     }
                     sceKernelUnlockMutex(vid_pool->mutex, 1);
-                    SceUInt wait_us = 50 * 1000;
+                    SceUInt wait_us = 25 * 1000;
                     sceKernelWaitSema(vid_pool->done_sema, 1, &wait_us);
                 }
 
@@ -2055,22 +3492,19 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
 
                 if (stop_flag && *stop_flag) break;
 
-                uint64_t rpos_now = s_stream_read_pos_ptr ? *s_stream_read_pos_ptr : 0;
-                int playback_started = (rpos_now > 0);
-                int is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
-                int gentle_io = (playback_started && !is_urgent);
-
                 if (slot_state == 2 && vlen > 0) {
                     consecutive_err = 0;
-                    size_t w = mux_write_interleaved_segment_ex(&mux, fp,
-                                                                vid_pool->slots[si].buf.buf, (size_t)vlen,
-                                                                a_ptr,
-                                                                (alen > 0) ? (size_t)alen : 0,
-                                                                gentle_io);
+                    size_t w = mux_write_interleaved_segment(&mux, write_fn, write_userp,
+                                                             vid_pool->slots[si].buf.buf, (size_t)vlen,
+                                                             a_ptr,
+                                                             (alen > 0) ? (size_t)alen : 0,
+                                                             0);
                     if (w > 0) {
-                        fflush(fp);
-                        total_written += (unsigned int)w;
-                        if (bytes_downloaded) *bytes_downloaded = total_written;
+                        total_written += (uint64_t)w;
+                        if (bytes_downloaded) {
+                            *bytes_downloaded = (total_written > 0xFFFFFF00ULL)
+                                ? 0xFFFFFF00U : (unsigned int)total_written;
+                        }
                     }
                 } else {
                     consecutive_err++;
@@ -2079,42 +3513,39 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
                 if (i == 1) {
                     SceUInt64 elapsed_us = sceKernelGetProcessTimeWide() - dl_start_us;
                     unsigned int kbps = (elapsed_us > 1000)
-                        ? (unsigned int)(((uint64_t)total_written * 1000ULL) / (elapsed_us / 1000ULL) / 1024ULL)
+                        ? (unsigned int)((total_written * 1000ULL) / (elapsed_us / 1000ULL) / 1024ULL)
                         : 0;
                     vt_log(VT_LOG_INFO, "[HTTP-HLS] Arranque VOD: seg 2/%d | %u KB | vel=%u KB/s",
-                           total_segs, total_written / 1024, kbps);
+                           total_segs, (unsigned int)(total_written / 1024ULL), kbps);
                 }
 
-                /* En cuanto mpv empieza a reproducir (rpos > 0), activar suavizado inmediato
-                 * (450 KB/s por worker = ~900 KB/s en 720p60) para evitar tirones durante los
-                 * primeros 10-15 segundos mientras mpv llena su cache de demuxer. Solo sube a
-                 * velocidad ilimitada si vts_read_fn reporta espera real de buffer (is_urgent). */
-                rpos_now = s_stream_read_pos_ptr ? *s_stream_read_pos_ptr : 0;
-                playback_started = (rpos_now > 0);
-                is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
-                if (playback_started && !is_urgent) {
-                    vid_pool->worker_speed_cap = s_high_bitrate_stream ? (450 * 1024) : (300 * 1024);
+                /* Mantener velocidad maxima hasta consolidar un colchon inicial de >= 1 MB delante
+                 * de libmpv (o >= 2 MB descargados en RAM); luego suavizar a ritmo constante. */
+                uint64_t rpos_now = s_stream_read_pos_ptr ? *s_stream_read_pos_ptr : 0;
+                uint64_t ahead_now = (total_written > rpos_now) ? (total_written - rpos_now) : 0;
+                int is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
+                if (rpos_now > 0 && !is_urgent &&
+                    (ahead_now >= (1024ULL * 1024ULL) || total_written >= (2048ULL * 1024ULL))) {
+                    vid_pool->worker_speed_cap = s_high_bitrate_stream ? (550 * 1024) : (320 * 1024);
                 } else {
                     vid_pool->worker_speed_cap = 0;
                 }
 
-                /* Control de ritmo (backpressure): mantener hasta ~12 MB en disco por delante
-                 * de la posicion de lectura de mpv (mas 8 MB en RAM de mpv = ~20 MB totales)
-                 * y pausar hasta bajar de ~8 MB para dejar CPU/ux0 completamente libres. */
-                uint64_t ahead_now = ((uint64_t)total_written > rpos_now) ? ((uint64_t)total_written - rpos_now) : 0;
-                if (s_stream_read_pos_ptr && ahead_now >= 12ULL * 1024ULL * 1024ULL) {
+                /* Control de ritmo (backpressure): mantener hasta ~14 MB en RAM por delante
+                 * de la posicion de lectura de mpv y pausar hasta bajar de ~9 MB. */
+                if (s_stream_read_pos_ptr && ahead_now >= 14ULL * 1024ULL * 1024ULL) {
                     while (!stop_flag || !(*stop_flag)) {
                         uint64_t rpos = *s_stream_read_pos_ptr;
-                        if (rpos >= (uint64_t)total_written ||
-                            ((uint64_t)total_written - rpos) < 8ULL * 1024ULL * 1024ULL) {
+                        if (rpos >= total_written ||
+                            (total_written - rpos) < 9ULL * 1024ULL * 1024ULL) {
                             break;
                         }
-                        sceKernelDelayThread(100 * 1000);
+                        sceKernelDelayThread(30 * 1000);
                     }
                     is_urgent = (s_stream_urgent_ptr && *s_stream_urgent_ptr);
                     vid_pool->worker_speed_cap = is_urgent
                         ? 0
-                        : (s_high_bitrate_stream ? (450 * 1024) : (300 * 1024));
+                        : (s_high_bitrate_stream ? (550 * 1024) : (320 * 1024));
                 }
 
                 /* Prefetch inmediato del siguiente segmento de audio en paralelo */
@@ -2171,142 +3602,33 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
                 }
                 consecutive_err = 0;
 
-                size_t w = mux_write_interleaved_segment(&mux, fp,
+                size_t w = mux_write_interleaved_segment(&mux, write_fn, write_userp,
                                                          v_buf.buf, (size_t)vlen,
                                                          a_ptr,
-                                                         (alen > 0) ? (size_t)alen : 0);
+                                                         (alen > 0) ? (size_t)alen : 0,
+                                                         0);
                 if (w > 0) {
-                    fflush(fp);
-                    total_written += (unsigned int)w;
-                    if (bytes_downloaded) *bytes_downloaded = total_written;
+                    total_written += (uint64_t)w;
+                    if (bytes_downloaded) {
+                        *bytes_downloaded = (total_written > 0xFFFFFF00ULL)
+                            ? 0xFFFFFF00U : (unsigned int)total_written;
+                    }
                 }
             }
         }
-        vt_log(VT_LOG_INFO, "[HTTP-HLS] Descarga VOD mux finalizada (%u bytes)", total_written);
+        vt_log(VT_LOG_INFO, "[HTTP-HLS] Descarga VOD mux finalizada (%llu bytes)",
+               (unsigned long long)total_written);
         free_segment_list(v_segs, v_count);
         free_segment_list(a_segs, a_count);
     } else {
-        /* Directo en vivo (DVR dual-track sin #EXT-X-ENDLIST): saltar al borde en vivo y refrescar */
-        long long last_seq = -1;
-        int consecutive_err = 0;
-        int first_iter = 1;
-
-        while (!stop_flag || !(*stop_flag)) {
-            if (!first_iter) {
-                if (has_aud_worker) {
-                    hls_aud_worker_submit(&aud_w, aud_pl_url, 20L);
-                }
-                vpl_ok = (curl_fetch_dyn_reuse(curl, vid_pl_url, ua, &pl_buf, 20L) > 0);
-                if (has_aud_worker) {
-                    apl_ok = (hls_aud_worker_wait(&aud_w) > 0);
-                }
-                if (!vpl_ok) {
-                    consecutive_err++;
-                    if (consecutive_err >= 3 || total_written == 0) {
-                        vt_log(VT_LOG_WARN, "[HTTP-HLS] Error al refrescar playlist live de video (%d)", consecutive_err);
-                        break;
-                    }
-                    hls_sleep_interruptible(1000, stop_flag);
-                    continue;
-                }
-            }
-            first_iter = 0;
-            consecutive_err = 0;
-
-            int is_endlist = (strstr((const char *)pl_buf.buf, "#EXT-X-ENDLIST") != NULL);
-            long long v_seq = parse_m3u8_media_sequence((const char *)pl_buf.buf);
-            char **v_segs = NULL;
-            int v_count = 0;
-            parse_m3u8_segment_list((const char *)pl_buf.buf, &v_segs, &v_count);
-
-            long long a_seq = v_seq;
-            char **a_segs = NULL;
-            int a_count = 0;
-            if (has_aud_worker && apl_ok && aud_w.buf.buf) {
-                a_seq = parse_m3u8_media_sequence((const char *)aud_w.buf.buf);
-                parse_m3u8_segment_list((const char *)aud_w.buf.buf, &a_segs, &a_count);
-            } else if (!has_aud_worker && curl_fetch_dyn_reuse(curl, aud_pl_url, ua, &pl_buf, 20L) > 0) {
-                a_seq = parse_m3u8_media_sequence((const char *)pl_buf.buf);
-                parse_m3u8_segment_list((const char *)pl_buf.buf, &a_segs, &a_count);
-            }
-
-            if (v_count <= 0) {
-                free_segment_list(v_segs, v_count);
-                free_segment_list(a_segs, a_count);
-                if (is_endlist) break;
-                hls_sleep_interruptible(1200, stop_flag);
-                continue;
-            }
-
-            long long v_end = v_seq + v_count - 1;
-            long long a_end = (a_count > 0) ? (a_seq + a_count - 1) : v_end;
-            long long live_end = (a_end < v_end) ? a_end : v_end;
-
-            if (last_seq < 0) {
-                /* Saltar directamente a los ultimos 3 segmentos para empezar en el directo actual */
-                last_seq = live_end - 3;
-                if (last_seq < v_seq - 1) last_seq = v_seq - 1;
-                vt_log(VT_LOG_INFO,
-                       "[HTTP-HLS] Directo dual en vivo: saltando al borde live (seq=%lld..%lld, dvr=%d segs)",
-                       last_seq + 1, live_end, v_count);
-            } else if (last_seq < v_seq - 1) {
-                /* Si nos atrasamos mas alla de la ventana DVR, re-enganchar al borde en vivo */
-                last_seq = live_end - 2;
-                if (last_seq < v_seq - 1) last_seq = v_seq - 1;
-            }
-
-            int downloaded_now = 0;
-            for (long long cur_seq = last_seq + 1; cur_seq <= live_end; cur_seq++) {
-                if (stop_flag && *stop_flag) break;
-                int vi = (int)(cur_seq - v_seq);
-                int ai = (int)(cur_seq - a_seq);
-                if (vi < 0 || vi >= v_count) continue;
-
-                int aud_submitted = 0;
-                if (has_aud_worker && ai >= 0 && ai < a_count) {
-                    hls_aud_worker_submit(&aud_w, a_segs[ai], 20L);
-                    aud_submitted = 1;
-                }
-
-                int vlen = curl_fetch_dyn_reuse(curl, v_segs[vi], ua, &v_buf, 20L);
-
-                int alen = 0;
-                const uint8_t *a_ptr = NULL;
-                if (aud_submitted) {
-                    alen = hls_aud_worker_wait(&aud_w);
-                    a_ptr = (alen > 0) ? aud_w.buf.buf : NULL;
-                } else if (vlen > 0 && ai >= 0 && ai < a_count) {
-                    alen = curl_fetch_dyn_reuse(curl, a_segs[ai], ua, &a_buf_fallback, 20L);
-                    a_ptr = (alen > 0) ? a_buf_fallback.buf : NULL;
-                }
-
-                if (stop_flag && *stop_flag) break;
-                if (vlen <= 0) {
-                    vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo seg live video seq=%lld", cur_seq);
-                    break;
-                }
-
-                size_t w = mux_write_interleaved_segment(&mux, fp,
-                                                         v_buf.buf, (size_t)vlen,
-                                                         a_ptr,
-                                                         (alen > 0) ? (size_t)alen : 0);
-                if (w > 0) {
-                    fflush(fp);
-                    total_written += (unsigned int)w;
-                    if (bytes_downloaded) *bytes_downloaded = total_written;
-                }
-                last_seq = cur_seq;
-                downloaded_now++;
-            }
-
-            free_segment_list(v_segs, v_count);
-            free_segment_list(a_segs, a_count);
-
-            if (is_endlist) break;
-            hls_sleep_interruptible(downloaded_now > 0 ? 500 : 1200, stop_flag);
-        }
-
-        vt_log(VT_LOG_INFO, "[HTTP-HLS] Sesion live dual finalizada (%u bytes)", total_written);
+        total_written = http_download_live_pipeline(curl,
+                                                    has_aud_worker ? &aud_w : NULL,
+                                                    &mux,
+                                                    write_fn, write_userp,
+                                                    ua, vid_pl_url, aud_pl_url,
+                                                    &pl_buf,
+                                                    (has_aud_worker && apl_ok) ? &aud_w.pl_buf : NULL,
+                                                    stop_flag, bytes_downloaded);
         free(pl_buf.buf);
     }
 
@@ -2315,20 +3637,19 @@ static int http_download_file_hls_vod_mux(CURL *curl, FILE *fp, const char *ua,
     free(mux.out_buf);
     free(v_buf.buf);
     free(a_buf_fallback.buf);
-    return (int)total_written;
+    return (total_written > 0x7FFFFFF0ULL) ? 0x7FFFFFF0 : (int)total_written;
 }
 
-static int http_download_file_hls(const char *manifest_url, const char *dest_path,
-                                  volatile int *stop_flag,
-                                  volatile unsigned int *bytes_downloaded)
+static int http_download_stream_hls(const char *manifest_url,
+                                    HttpStreamWriteFn write_fn, void *write_userp,
+                                    volatile int *stop_flag,
+                                    volatile unsigned int *bytes_downloaded)
 {
-    FILE *fp = fopen(dest_path, "wb");
-    if (!fp) return -1;
-    setvbuf(fp, NULL, _IONBF, 0);
+    if (!write_fn) return -1;
 
-    CURL *curl = curl_easy_init();
+    int cdn_slot = -1;
+    CURL *curl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
     if (!curl) {
-        fclose(fp);
         return -1;
     }
 
@@ -2339,15 +3660,51 @@ static int http_download_file_hls(const char *manifest_url, const char *dest_pat
         ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
     }
 
-    CurlDynBufCtx m_buf = { NULL, 0, 0, 512 * 1024, stop_flag };
-    vt_log(VT_LOG_INFO, "[HTTP-HLS] Descargando manifiesto maestro directo de YouTube...");
-    int mlen = curl_fetch_dyn_reuse(curl, manifest_url, ua, &m_buf, 20L);
-    if (mlen <= 0) {
-        vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo al obtener manifiesto maestro");
-        free(m_buf.buf);
-        curl_easy_cleanup(curl);
-        fclose(fp);
-        return 0;
+    CurlM3u8BufCtx m_buf = { NULL, 0, 0, 16 * 1024 * 1024, 0, 0, 0, stop_flag };
+    int used_manifest_cache = 0;
+
+    if (s_hls_manifest_cache_mtx >= 0) sceKernelLockMutex(s_hls_manifest_cache_mtx, 1, NULL);
+    if (s_cached_manifest_url[0] != '\0' && s_cached_manifest_body != NULL &&
+        s_cached_manifest_len > 0 && strcmp(s_cached_manifest_url, manifest_url) == 0) {
+        SceUInt64 now_us = sceKernelGetProcessTimeWide();
+        if (now_us >= s_cached_manifest_time_us &&
+            (now_us - s_cached_manifest_time_us) < (600ULL * 1000000ULL)) {
+            m_buf.buf = (uint8_t *)malloc(s_cached_manifest_len + 1);
+            if (m_buf.buf) {
+                memcpy(m_buf.buf, s_cached_manifest_body, s_cached_manifest_len + 1);
+                m_buf.len = s_cached_manifest_len;
+                m_buf.cap = s_cached_manifest_len + 1;
+                used_manifest_cache = 1;
+            }
+        }
+    }
+    if (s_hls_manifest_cache_mtx >= 0) sceKernelUnlockMutex(s_hls_manifest_cache_mtx, 1);
+
+    if (used_manifest_cache) {
+        vt_log(VT_LOG_INFO, "[HTTP-HLS] Manifiesto maestro reutilizado desde cache RAM (%u bytes)",
+               (unsigned int)m_buf.len);
+    } else {
+        vt_log(VT_LOG_INFO, "[HTTP-HLS] Descargando manifiesto maestro directo de YouTube...");
+        int mlen = curl_fetch_m3u8_reuse(curl, manifest_url, ua, &m_buf, 20L, NULL, NULL);
+        if (mlen <= 0) {
+            vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo al obtener manifiesto maestro");
+            free(m_buf.buf);
+            curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
+            return 0;
+        }
+        if (strstr((const char *)m_buf.buf, "#EXT-X-STREAM-INF:") != NULL) {
+            if (s_hls_manifest_cache_mtx >= 0) sceKernelLockMutex(s_hls_manifest_cache_mtx, 1, NULL);
+            char *copy = (char *)malloc(m_buf.len + 1);
+            if (copy) {
+                memcpy(copy, m_buf.buf, m_buf.len + 1);
+                free(s_cached_manifest_body);
+                s_cached_manifest_body = copy;
+                s_cached_manifest_len = m_buf.len;
+                snprintf(s_cached_manifest_url, sizeof(s_cached_manifest_url), "%s", manifest_url);
+                s_cached_manifest_time_us = sceKernelGetProcessTimeWide();
+            }
+            if (s_hls_manifest_cache_mtx >= 0) sceKernelUnlockMutex(s_hls_manifest_cache_mtx, 1);
+        }
     }
 
     char media_url[2048] = {0};
@@ -2362,8 +3719,7 @@ static int http_download_file_hls(const char *manifest_url, const char *dest_pat
                               &is_dual, &sel_w, &sel_h, &sel_fps) != 0) {
             vt_log(VT_LOG_WARN, "[HTTP-HLS] No se encontro variante H.264+AAC usable en el manifiesto");
             free(m_buf.buf);
-            curl_easy_cleanup(curl);
-            fclose(fp);
+            curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
             return 0;
         }
         vt_log(VT_LOG_INFO, "[HTTP-HLS] Variante %s seleccionada: %dx%d @%dfps (calidad<=%up)",
@@ -2374,146 +3730,122 @@ static int http_download_file_hls(const char *manifest_url, const char *dest_pat
     } else {
         vt_log(VT_LOG_WARN, "[HTTP-HLS] Manifiesto no reconocido");
         free(m_buf.buf);
-        curl_easy_cleanup(curl);
-        fclose(fp);
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
         return 0;
     }
 
     /* Si es VOD dual-track (VISIONOS), descargar y muxear video .ts + audio AAC en tiempo real */
     if (is_dual) {
         free(m_buf.buf);
-        int res = http_download_file_hls_vod_mux(curl, fp, ua, media_url, audio_url,
-                                                 stop_flag, bytes_downloaded);
-        curl_easy_cleanup(curl);
-        fclose(fp);
+        int res = http_download_stream_hls_vod_mux(curl, write_fn, write_userp, ua,
+                                                   media_url, audio_url,
+                                                   stop_flag, bytes_downloaded);
+        if (res <= 0 && (!stop_flag || !(*stop_flag))) {
+            http_invalidate_hls_manifest_cache();
+        }
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
         return res;
     }
 
-    /* Directo en vivo muxed (.ts ya trae H.264 + AAC) */
+    /* Directo en vivo muxed (.ts ya trae H.264 + AAC): usar el mismo pipeline paralelo de 3 workers */
+    int init_plen = curl_fetch_m3u8_reuse(curl, media_url, ua, &m_buf, 15L, NULL, NULL);
+    if (init_plen <= 0) {
+        vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo al obtener playlist muxed inicial");
+        free(m_buf.buf);
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
+        return 0;
+    }
+
+    int init_is_vod = (m_buf.is_vod_playlist ||
+                       strstr((const char *)m_buf.buf, "#EXT-X-ENDLIST") != NULL);
+    if (!init_is_vod) {
+        s_is_live_stream = 1;
+        uint64_t live_bytes = http_download_live_pipeline(curl, NULL, NULL,
+                                                          write_fn, write_userp,
+                                                          ua, media_url, NULL,
+                                                          &m_buf, NULL,
+                                                          stop_flag, bytes_downloaded);
+        if (live_bytes == 0 && (!stop_flag || !(*stop_flag))) {
+            http_invalidate_hls_manifest_cache();
+        }
+        free(m_buf.buf);
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
+        return (live_bytes > 0x7FFFFFF0ULL) ? 0x7FFFFFF0 : (int)live_bytes;
+    }
+
+    s_is_live_stream = 0;
+    int seg_cdn_slot = -1;
+    CURL *seg_curl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &seg_cdn_slot);
+    CURL *use_seg_curl = seg_curl ? seg_curl : curl;
+
     CurlStreamDownloadCtx sctx;
-    sctx.fp = fp;
+    sctx.write_fn = write_fn;
+    sctx.write_userp = write_userp;
+    sctx.is_live = 0;
     sctx.stop_flag = stop_flag;
     sctx.bytes_downloaded = bytes_downloaded;
     sctx.total = 0;
 
-    long long last_seq = -1;
-    int consecutive_errors = 0;
-
-    while (!stop_flag || !(*stop_flag)) {
-        int plen = curl_fetch_dyn_reuse(curl, media_url, ua, &m_buf, 20L);
-        if (plen <= 0) {
-            consecutive_errors++;
-            if (consecutive_errors >= 3 || sctx.total == 0) {
-                vt_log(VT_LOG_WARN, "[HTTP-HLS] Error al refrescar playlist (%d)", consecutive_errors);
-                break;
-            }
-            hls_sleep_interruptible(1000, stop_flag);
-            continue;
+    char **mux_segs = NULL;
+    int mux_seg_count = 0;
+    parse_m3u8_segment_list((const char *)m_buf.buf, &mux_segs, &mux_seg_count);
+    for (int i = 0; i < mux_seg_count && (!stop_flag || !(*stop_flag)); i++) {
+        http_apply_curl_fast_opts(use_seg_curl);
+        curl_easy_setopt(use_seg_curl, CURLOPT_MAXCONNECTS, 4L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_URL, mux_segs[i]);
+        curl_easy_setopt(use_seg_curl, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_USERAGENT, ua);
+        curl_easy_setopt(use_seg_curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
+        curl_easy_setopt(use_seg_curl, CURLOPT_WRITEDATA, (void *)&sctx);
+        curl_easy_setopt(use_seg_curl, CURLOPT_BUFFERSIZE, 131072L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(use_seg_curl, CURLOPT_TIMEOUT, 20L);
+        if (stop_flag) {
+            curl_easy_setopt(use_seg_curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(use_seg_curl, CURLOPT_XFERINFOFUNCTION, curl_stop_progress_cb);
+            curl_easy_setopt(use_seg_curl, CURLOPT_XFERINFODATA, (void *)stop_flag);
         }
-        consecutive_errors = 0;
-
-        const char *pl_txt = (const char *)m_buf.buf;
-        long long media_seq = 0;
-        int is_endlist = (strstr(pl_txt, "#EXT-X-ENDLIST") != NULL);
-        int total_segs = 0;
-
-        const char *p = pl_txt;
-        while (*p) {
-            const char *eol = strchr(p, '\n');
-            size_t len = eol ? (size_t)(eol - p) : strlen(p);
-            while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
-            if (len > 0) {
-                if (strncmp(p, "#EXT-X-MEDIA-SEQUENCE:", 22) == 0) {
-                    media_seq = strtoll(p + 22, NULL, 10);
-                } else if (p[0] != '#' && (strncmp(p, "https://", 8) == 0 || strncmp(p, "http://", 7) == 0)) {
-                    total_segs++;
-                }
-            }
-            if (!eol) break;
-            p = eol + 1;
+        if (curl_easy_perform(use_seg_curl) != CURLE_OK && stop_flag && *stop_flag) {
+            break;
         }
-
-        if (last_seq < 0) {
-            last_seq = (total_segs > 3) ? (media_seq + total_segs - 4) : (media_seq - 1);
-            vt_log(VT_LOG_INFO, "[HTTP-HLS] Playlist en vivo lista (seq=%lld segs=%d)", media_seq, total_segs);
-        }
-
-        int downloaded_now = 0;
-        int seg_idx = 0;
-        p = pl_txt;
-        while (*p && (!stop_flag || !(*stop_flag))) {
-            const char *eol = strchr(p, '\n');
-            size_t len = eol ? (size_t)(eol - p) : strlen(p);
-            while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
-
-            if (len > 0 && p[0] != '#' && (strncmp(p, "https://", 8) == 0 || strncmp(p, "http://", 7) == 0)) {
-                long long cur_seq = media_seq + seg_idx;
-                seg_idx++;
-                if (cur_seq > last_seq && len < 2048) {
-                    char seg_url[2048];
-                    memcpy(seg_url, p, len);
-                    seg_url[len] = '\0';
-
-                    curl_easy_setopt(curl, CURLOPT_URL, seg_url);
-                    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
-                    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-                    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-                    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
-                    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
-                    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&sctx);
-                    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
-                    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
-
-                    CURLcode sres = curl_easy_perform(curl);
-                    if (sres == CURLE_OK) {
-                        last_seq = cur_seq;
-                        downloaded_now++;
-                    } else if (stop_flag && *stop_flag) {
-                        break;
-                    } else {
-                        vt_log(VT_LOG_WARN, "[HTTP-HLS] Fallo segmento seq=%lld res=%d", cur_seq, (int)sres);
-                        break;
-                    }
-                }
-            }
-
-            if (!eol) break;
-            p = eol + 1;
-        }
-
-        if (is_endlist) break;
-        hls_sleep_interruptible(downloaded_now > 0 ? 500 : 1200, stop_flag);
     }
+    free_segment_list(mux_segs, mux_seg_count);
 
-    vt_log(VT_LOG_INFO, "[HTTP-HLS] Sesion HLS finalizada (bytes=%u)", sctx.total);
+    if (seg_curl) {
+        curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, seg_curl, seg_cdn_slot);
+    }
+    vt_log(VT_LOG_INFO, "[HTTP-HLS] Sesion HLS finalizada (bytes=%llu)", (unsigned long long)sctx.total);
     free(m_buf.buf);
-    curl_easy_cleanup(curl);
-    fclose(fp);
-    return (int)sctx.total;
+    curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
+    return (sctx.total > 0x7FFFFFF0ULL) ? 0x7FFFFFF0 : (int)sctx.total;
 }
 
-static int http_download_file_curl(const char *url, const char *dest_path,
-                                   volatile int *stop_flag,
-                                   volatile unsigned int *bytes_downloaded)
+static int http_download_stream_curl(const char *url,
+                                     HttpStreamWriteFn write_fn, void *write_userp,
+                                     volatile int *stop_flag,
+                                     volatile unsigned int *bytes_downloaded)
 {
     if (strstr(url, ".m3u8") != NULL ||
         strstr(url, "/hls_variant/") != NULL ||
-        strstr(url, "/hls_playlist/") != NULL) {
-        return http_download_file_hls(url, dest_path, stop_flag, bytes_downloaded);
+        strstr(url, "/hls_playlist/") != NULL ||
+        strstr(url, "/hls_manifest/") != NULL) {
+        return http_download_stream_hls(url, write_fn, write_userp, stop_flag, bytes_downloaded);
     }
 
-    FILE *fp = fopen(dest_path, "wb");
-    if (!fp) return -1;
-    setvbuf(fp, NULL, _IONBF, 0);
+    if (!write_fn) return -1;
 
-    CURL *curl = curl_easy_init();
+    int cdn_slot = -1;
+    CURL *curl = curl_pool_acquire(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, &cdn_slot);
     if (!curl) {
-        fclose(fp);
         return -1;
     }
 
     CurlStreamDownloadCtx ctx;
-    ctx.fp = fp;
+    ctx.write_fn = write_fn;
+    ctx.write_userp = write_userp;
+    ctx.is_live = 0;
     ctx.stop_flag = stop_flag;
     ctx.bytes_downloaded = bytes_downloaded;
     ctx.total = 0;
@@ -2531,6 +3863,8 @@ static int http_download_file_curl(const char *url, const char *dest_path,
         ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
     }
 
+    http_apply_curl_fast_opts(curl);
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 3L);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -2538,51 +3872,49 @@ static int http_download_file_curl(const char *url, const char *dest_path,
     curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&ctx);
-    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 131072L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    if (stop_flag) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_stop_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)stop_flag);
+    }
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada res=%d status=%ld bytes=%u",
-           (int)res, http_code, ctx.total);
+    vt_log(VT_LOG_INFO, "[HTTP] Descarga curl finalizada res=%d status=%ld bytes=%llu",
+           (int)res, http_code, (unsigned long long)ctx.total);
 
-    curl_easy_cleanup(curl);
-    fclose(fp);
+    curl_pool_release(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx, curl, cdn_slot);
     if (http_code >= 400 || (res != CURLE_OK && ctx.total < 10000)) {
         return 0;
     }
-    return (int)ctx.total;
+    return (ctx.total > 0x7FFFFFF0ULL) ? 0x7FFFFFF0 : (int)ctx.total;
 }
 
-int http_download_file(const char *url, const char *dest_path, volatile int *stop_flag, volatile unsigned int *bytes_downloaded)
+int http_download_stream(const char *url, HttpStreamWriteFn write_fn, void *write_userp,
+                         volatile int *stop_flag, volatile unsigned int *bytes_downloaded)
 {
     int stream_tmpl;
     int connection;
     int request;
     int status;
-    unsigned int total = 0;
+    uint64_t total = 0;
     int received;
-    FILE *fp;
     static char chunk_buf[64 * 1024];
 
-    if (!http_ready || !url || !dest_path) return -1;
+    if (!http_ready || !url || !write_fn) return -1;
+    s_is_live_stream = 0;
 
     if (strncmp(url, "https://", 8) == 0) {
-        vt_log(VT_LOG_INFO, "[HTTP] Descargando stream HTTPS directo con libcurl a %s", dest_path);
-        return http_download_file_curl(url, dest_path, stop_flag, bytes_downloaded);
-    }
-
-    vt_log(VT_LOG_INFO, "[HTTP] Descargando stream continuo desde '%s' a %s", url, dest_path);
-    fp = fopen(dest_path, "wb");
-    if (!fp) {
-        vt_log(VT_LOG_ERROR, "[HTTP] No se pudo abrir %s para escritura", dest_path);
-        return -1;
+        int rc = http_download_stream_curl(url, write_fn, write_userp, stop_flag, bytes_downloaded);
+        /* Cerrar sockets CDN inactivos (rr*.googlevideo.com) al terminar cada video/Short;
+         * s_curl_share conserva DNS + sesion TLS en RAM para reconectar en 1-RTT sin agotar sceSsl. */
+        curl_pool_drain_idle(s_cdn_curl_pool, CURL_CDN_POOL_SIZE, s_cdn_pool_mtx);
+        return rc;
     }
 
     stream_tmpl = sceHttpCreateTemplate(BROWSER_USER_AGENT, SCE_HTTP_VERSION_1_1, 0);
@@ -2592,25 +3924,20 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
 
     connection = sceHttpCreateConnectionWithURL(stream_tmpl, url, 0);
     if (connection < 0) {
-        vt_log(VT_LOG_ERROR, "[HTTP] Error conexion stream: %d", connection);
         if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
-        fclose(fp);
         return connection;
     }
 
     request = sceHttpCreateRequestWithURL(connection, SCE_HTTP_METHOD_GET, url, 0);
     if (request < 0) {
-        vt_log(VT_LOG_ERROR, "[HTTP] Error request stream: %d", request);
         sceHttpDeleteConnection(connection);
         if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
-        fclose(fp);
         return request;
     }
 
     sceHttpSetAutoRedirect(request, 1);
     sceHttpAddRequestHeader(request, "User-Agent", BROWSER_USER_AGENT, SCE_HTTP_HEADER_OVERWRITE);
     sceHttpAddRequestHeader(request, "Accept", "*/*", SCE_HTTP_HEADER_OVERWRITE);
-    sceHttpAddRequestHeader(request, "Range", "bytes=0-", SCE_HTTP_HEADER_OVERWRITE);
     sceHttpAddRequestHeader(request, "Connection", "keep-alive", SCE_HTTP_HEADER_OVERWRITE);
     sceHttpSetConnectTimeOut(request, 15000000);
     sceHttpSetSendTimeOut(request, 15000000);
@@ -2618,33 +3945,104 @@ int http_download_file(const char *url, const char *dest_path, volatile int *sto
 
     status = sceHttpSendRequest(request, NULL, 0);
     if (status >= 0) sceHttpGetStatusCode(request, &status);
-    vt_log(VT_LOG_INFO, "[HTTP] Descarga stream iniciada. status=%d", status);
 
     if (status >= 200 && status < 400) {
         while (!stop_flag || !(*stop_flag)) {
             received = sceHttpReadData(request, chunk_buf, sizeof(chunk_buf));
             if (received <= 0) break;
 
-            size_t written = fwrite(chunk_buf, 1, received, fp);
-            if (written > 0) {
-                fflush(fp);
-                total += (unsigned int)written;
-                if (bytes_downloaded) *bytes_downloaded = total;
+            size_t written = write_fn(write_userp, chunk_buf, (size_t)received, 0);
+            if (written == 0) break;
+            total += (uint64_t)written;
+            if (bytes_downloaded) {
+                *bytes_downloaded = (total > 0xFFFFFF00ULL) ? 0xFFFFFF00U : (unsigned int)total;
             }
         }
-    } else {
-        total = 0;
     }
 
-    fclose(fp);
     sceHttpDeleteRequest(request);
     sceHttpDeleteConnection(connection);
     if (stream_tmpl != http_template && stream_tmpl >= 0) sceHttpDeleteTemplate(stream_tmpl);
-    return (int)total;
+    return (total > 0x7FFFFFF0ULL) ? 0x7FFFFFF0 : (int)total;
+}
+
+static size_t file_stream_sink_cb(void *userp, const void *data, size_t len, int is_live)
+{
+    (void)is_live;
+    FILE *fp = (FILE *)userp;
+    if (!fp || !data || len == 0) return 0;
+    size_t w = fwrite(data, 1, len, fp);
+    if (w > 0) fflush(fp);
+    return w;
+}
+
+int http_download_file(const char *url, const char *dest_path, volatile int *stop_flag, volatile unsigned int *bytes_downloaded)
+{
+    if (!http_ready || !url || !dest_path) return -1;
+    FILE *fp = fopen(dest_path, "wb");
+    if (!fp) {
+        vt_log(VT_LOG_ERROR, "[HTTP] No se pudo abrir %s para escritura", dest_path);
+        return -1;
+    }
+    int res = http_download_stream(url, file_stream_sink_cb, fp, stop_flag, bytes_downloaded);
+    fclose(fp);
+    return res;
 }
 
 void http_shutdown(void)
 {
+    for (int i = 0; i < CURL_IMG_POOL_SIZE; i++) {
+        if (s_img_curl_pool[i].curl) {
+            curl_easy_cleanup(s_img_curl_pool[i].curl);
+            s_img_curl_pool[i].curl = NULL;
+        }
+        s_img_curl_pool[i].in_use = 0;
+    }
+    for (int i = 0; i < CURL_API_POOL_SIZE; i++) {
+        if (s_api_curl_pool[i].curl) {
+            curl_easy_cleanup(s_api_curl_pool[i].curl);
+            s_api_curl_pool[i].curl = NULL;
+        }
+        s_api_curl_pool[i].in_use = 0;
+    }
+    for (int i = 0; i < CURL_CDN_POOL_SIZE; i++) {
+        if (s_cdn_curl_pool[i].curl) {
+            curl_easy_cleanup(s_cdn_curl_pool[i].curl);
+            s_cdn_curl_pool[i].curl = NULL;
+        }
+        s_cdn_curl_pool[i].in_use = 0;
+    }
+    free(s_cached_manifest_body);
+    s_cached_manifest_body = NULL;
+    s_cached_manifest_url[0] = '\0';
+    s_cached_manifest_len = 0;
+
+    if (s_curl_share) {
+        curl_share_cleanup(s_curl_share);
+        s_curl_share = NULL;
+    }
+    if (s_hls_manifest_cache_mtx >= 0) {
+        sceKernelDeleteMutex(s_hls_manifest_cache_mtx);
+        s_hls_manifest_cache_mtx = -1;
+    }
+    if (s_img_pool_mtx >= 0) {
+        sceKernelDeleteMutex(s_img_pool_mtx);
+        s_img_pool_mtx = -1;
+    }
+    if (s_api_pool_mtx >= 0) {
+        sceKernelDeleteMutex(s_api_pool_mtx);
+        s_api_pool_mtx = -1;
+    }
+    if (s_cdn_pool_mtx >= 0) {
+        sceKernelDeleteMutex(s_cdn_pool_mtx);
+        s_cdn_pool_mtx = -1;
+    }
+    for (int i = 0; i < CURL_SHARE_MTX_COUNT; i++) {
+        if (s_curl_share_mtx[i] >= 0) {
+            sceKernelDeleteMutex(s_curl_share_mtx[i]);
+            s_curl_share_mtx[i] = -1;
+        }
+    }
     if (http_template >= 0) sceHttpDeleteTemplate(http_template);
     if (s_http_mutex >= 0) {
         sceKernelDeleteMutex(s_http_mutex);
