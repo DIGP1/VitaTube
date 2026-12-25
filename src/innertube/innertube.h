@@ -104,6 +104,11 @@ InnerTubeStatus innertube_fetch_more_home(AuthSession *session,
 
 /* Reinicia el estado de continuacion y cache de Shorts (al iniciar/cerrar sesion). */
 void innertube_reset_shorts_feed(void);
+void innertube_shutdown(void);
+void innertube_register_cancel_flag(volatile int *cancel_flag);
+void innertube_unregister_cancel_flag(void);
+void innertube_invalidate_stream_cache(void);
+void innertube_prewarm_visitor_data(void);
 
 /*
  * Consulta https://www.youtube.com/youtubei/v1/next para obtener el canal autor del video/Short,
@@ -143,6 +148,7 @@ InnerTubeStatus innertube_fetch_channel(AuthSession *session,
  */
 void innertube_mark_video_watched(const char *video_id);
 int innertube_is_video_watched(const char *video_id);
+void innertube_flush_watched_ids(void);
 
 /*
  * Sesion de seguimiento de historial en tiempo real (videostatsPlaybackUrl + videostatsWatchtimeUrl).

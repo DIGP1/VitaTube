@@ -8,6 +8,7 @@
 static int log_ready = 0;
 static FILE *s_log_file = NULL;
 static SceUID s_log_mutex = -1;
+static char s_log_io_buf[16 * 1024];
 
 int vt_log_init(void)
 {
@@ -22,8 +23,8 @@ int vt_log_init(void)
     mkdir("ux0:data/VitaTube", 0777);
     s_log_file = fopen("ux0:data/VitaTube/vitatube.log", "w");
     if (s_log_file) {
+        setvbuf(s_log_file, s_log_io_buf, _IOFBF, sizeof(s_log_io_buf));
         fprintf(s_log_file, "=== VitaTube Log Iniciado ===\n");
-        fflush(s_log_file);
     }
 
     return 0;
@@ -47,7 +48,9 @@ void vt_log(int level, const char *format, ...)
 
     if (s_log_file) {
         fprintf(s_log_file, "%s\n", message);
-        fflush(s_log_file);
+        if (level == VT_LOG_ERROR) {
+            fflush(s_log_file);
+        }
     }
 
     if (s_log_mutex >= 0) {

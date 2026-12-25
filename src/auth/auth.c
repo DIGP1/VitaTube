@@ -1,4 +1,5 @@
 #include "auth.h"
+#include "../network/http.h"
 #include "../log.h"
 
 #include <psp2/io/stat.h>
@@ -72,11 +73,9 @@ static AuthStatus oauth_post_urlencoded(const char *url, const char *post_fields
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
 
     /* Parametros esenciales para PS Vita: sin senales POSIX y timeouts contra caidas de Wi-Fi */
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    http_apply_curl_fast_opts(curl);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
