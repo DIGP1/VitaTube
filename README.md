@@ -1,6 +1,6 @@
 # VitaTube
 
-Un cliente homebrew de YouTube para PlayStation Vita escrito en C (`v2.20`). Permite conectarse **directamente a YouTube sin servidores privados ni VPS**, iniciar sesión con tu cuenta de Google, sincronizar tu historial y tiempo de visualización real, explorar Inicio con scroll infinito, Tendencias, Suscripciones y Shorts (en vista estándar y pantalla completa vertical), leer comentarios y reproducir videos hasta **720p 60fps** y transmisiones en directo mediante decodificación por hardware (`SceVideodec` + `libmpv` GXM) sobre `vita2d`.
+Un cliente homebrew de YouTube para PlayStation Vita escrito en C (`v2.20`). Permite conectarse **directamente a YouTube**, iniciar sesión con tu cuenta de Google, sincronizar tu historial y tiempo de visualización real, explorar Inicio con scroll infinito, Tendencias, Suscripciones y Shorts (en vista estándar y pantalla completa vertical), leer comentarios y reproducir videos hasta **720p 60fps** y transmisiones en directo mediante decodificación por hardware (`SceVideodec` + `libmpv` GXM) sobre `vita2d`.
 
 > Proyecto homebrew no oficial, sin fines de lucro y sin afiliación con YouTube ni Google, desarrollado para la comunidad de PlayStation Vita.
 
