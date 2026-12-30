@@ -369,7 +369,8 @@ static void load_config(void)
         file = fopen("ux0:data/VitaTube/config.ini", "w");
         if (file) {
             fprintf(file, "api_url=%s\nproxy_url=%s\nstream_api_url=%s\nregion=auto\n"
-                    "max_quality=480\nautoplay=1\nlang=auto\n", PIPED_API, PIPED_PROXY, STREAM_API_BASE_URL);
+                    "max_quality=480\nautoplay=1\nlang=auto\nsave_logs=0\n",
+                    PIPED_API, PIPED_PROXY, STREAM_API_BASE_URL);
             fclose(file);
         }
         return;
@@ -416,6 +417,11 @@ static void load_config(void)
             char lbuf[16];
             if (sscanf(line + 5, "%15s", lbuf) == 1) {
                 i18n_set_mode_code(lbuf);
+            }
+        } else if (strncmp(line, "save_logs=", 10) == 0) {
+            int sl = 0;
+            if (sscanf(line + 10, "%d", &sl) == 1) {
+                vt_log_set_file_enabled(sl != 0);
             }
         }
     }
@@ -1037,6 +1043,27 @@ void youtube_get_last_video_channel(YoutubeChannelBrief *out)
     innertube_get_last_video_channel(out);
 }
 
+int youtube_get_last_player_details(const char *video_id,
+                                    char *out_title, unsigned int title_sz,
+                                    char *out_author, unsigned int author_sz,
+                                    unsigned int *out_duration,
+                                    unsigned long *out_views)
+{
+    return innertube_get_last_player_details(video_id, out_title, (size_t)title_sz,
+                                             out_author, (size_t)author_sz,
+                                             out_duration, out_views);
+}
+
+int youtube_fetch_account_profile(char *out_name, unsigned int name_sz,
+                                  char *out_avatar_url, unsigned int avatar_sz)
+{
+    InnerTubeStatus st = innertube_get_account_profile(&s_oauth_session,
+                                                       i18n_get_hl(), region_code,
+                                                       out_name, (size_t)name_sz,
+                                                       out_avatar_url, (size_t)avatar_sz);
+    return (st == IT_OK) ? 0 : -1;
+}
+
 int youtube_get_channel_page(const char *channel_id, const char *channel_name,
                              YoutubeChannelPage *out_page)
 {
@@ -1201,9 +1228,10 @@ void youtube_save_config(void)
     fprintf(file, "max_quality=%u\n", max_quality);
     fprintf(file, "autoplay=%d\n", autoplay_enabled ? 1 : 0);
     fprintf(file, "lang=%s\n", i18n_get_mode_code());
+    fprintf(file, "save_logs=%d\n", vt_log_is_file_enabled() ? 1 : 0);
     fclose(file);
-    vt_log(VT_LOG_INFO, "[Config] Guardado quality=%up autoplay=%d lang=%s",
-           max_quality, autoplay_enabled, i18n_get_mode_code());
+    vt_log(VT_LOG_INFO, "[Config] Guardado quality=%up autoplay=%d lang=%s save_logs=%d",
+           max_quality, autoplay_enabled, i18n_get_mode_code(), vt_log_is_file_enabled());
 }
 
 void youtube_clear_caption_tracks(void)

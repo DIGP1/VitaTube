@@ -46,6 +46,8 @@ typedef struct YoutubeChannelBrief {
     char handle[64];
     char subscribers[64];
     char avatar_url[512];
+    char comment_count_text[24];
+    char like_count_text[24];
 } YoutubeChannelBrief;
 
 typedef struct YoutubeChannelPost {
@@ -119,6 +121,13 @@ int youtube_get_comments(const char *video_id,
                          char *out_avatar_url, unsigned int avatar_sz,
                          YoutubeComment *out_comments, unsigned int max_comments);
 void youtube_get_last_video_channel(YoutubeChannelBrief *out);
+int youtube_get_last_player_details(const char *video_id,
+                                    char *out_title, unsigned int title_sz,
+                                    char *out_author, unsigned int author_sz,
+                                    unsigned int *out_duration,
+                                    unsigned long *out_views);
+int youtube_fetch_account_profile(char *out_name, unsigned int name_sz,
+                                  char *out_avatar_url, unsigned int avatar_sz);
 int youtube_get_channel_page(const char *channel_id, const char *channel_name,
                              YoutubeChannelPage *out_page);
 void youtube_mark_video_watched(const char *video_id);

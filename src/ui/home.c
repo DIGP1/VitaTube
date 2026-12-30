@@ -18,6 +18,7 @@
 #include "log.h"
 #include "i18n.h"
 #include "home.h"
+#include "font_data.h"
 #include "button_icons_data.h"
 #include "youtube.h"
 #include "innertube.h"
@@ -33,6 +34,157 @@
 #define THUMBNAIL_BUFFER_SIZE 131072
 
 static vita2d_pgf *font;
+
+/* 6 instancias dedicadas de vita2d_font (una por tamano entero exacto en pixeles), todas
+ * compartiendo el mismo buffer TTF embebido en memoria (sin depender de app0:).
+ * libvita2d guarda cada glifo al primer tamano dibujado y reescala los demas; separar por
+ * bucket garantiza rasterizacion FreeType 1:1 nativa sin reescalado borroso (~1.5 MB CDRAM). */
+#define UI_FONT_BUCKET_COUNT 6
+static const unsigned int s_ui_font_px[UI_FONT_BUCKET_COUNT] = { 11, 12, 13, 16, 19, 28 };
+static vita2d_font *ui_fonts[UI_FONT_BUCKET_COUNT] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static int ui_font = 0; /* 1 cuando los buckets FreeType estan listos */
+
+static int ui_scale_to_bucket(float scale)
+{
+    if (scale <= 0.46f) return 0; /* 11px: badges de duracion, vistas/fecha, texto pequeno */
+    if (scale <= 0.54f) return 1; /* 12px: canales, barra inferior de botones, metadata */
+    if (scale <= 0.64f) return 2; /* 13px: titulos de tarjetas de video, teclado, busqueda */
+    if (scale <= 0.78f) return 3; /* 16px: Buscar, subtitulos, ajustes, encabezados */
+    if (scale <= 0.96f) return 4; /* 19px: titulos de pagina (Inicio, Resultados, reproductor) */
+    return 5;                     /* 28px: splash VitaTube, codigo OAuth, iniciales grandes */
+}
+
+/* DejaVuSans cubre latin, acentos, simbolos y cirilico (Ruso), pero no CJK/Japones.
+ * Solo los bloques CJK/Hangul/Fullwidth reales hacen fallback a la fuente PGF del sistema.
+ * Los selectores invisibles (U+FE0F/U+200D) y emojis 4-byte NO deben activar PGF porque
+ * PGF los dibuja como guiones bajos '_'. */
+static int text_needs_pgf_fallback(const char *s)
+{
+    if (!ui_font) return 1;
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p;
+        if (c < 0x80) {
+            p++;
+            continue;
+        }
+        if ((c & 0xE0) == 0xC0) {
+            if (!p[1]) break;
+            p += 2;
+            continue;
+        }
+        if ((c & 0xF0) == 0xE0) {
+            if (!p[1] || !p[2]) break;
+            unsigned int cp = ((unsigned int)(c & 0x0F) << 12) |
+                              ((unsigned int)(p[1] & 0x3F) << 6) |
+                              ((unsigned int)(p[2] & 0x3F));
+            if ((cp >= 0x2E80 && cp <= 0x9FFF) ||
+                (cp >= 0xAC00 && cp <= 0xD7AF) ||
+                (cp >= 0xF900 && cp <= 0xFAFF) ||
+                (cp >= 0xFF00 && cp <= 0xFFEF)) {
+                return 1;
+            }
+            p += 3;
+            continue;
+        }
+        if ((c & 0xF8) == 0xF0) {
+            if (!p[1] || !p[2] || !p[3]) break;
+            p += 4;
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
+/* Limpia caracteres invisibles (FE0E/FE0F/ZWJ/bidi) y emojis 4-byte que vita2d_font (UCS-2)
+ * o PGF dibujarian como '_' o cuadros vacios. Fast-path sin copia para texto ASCII puro. */
+static const char *sanitize_text_for_render(const char *src, char *dst, size_t dst_sz)
+{
+    if (!src || !src[0]) return "";
+    const unsigned char *scan = (const unsigned char *)src;
+    int needs_clean = 0;
+    while (*scan) {
+        if (*scan >= 0xE0) {
+            needs_clean = 1;
+            break;
+        }
+        scan++;
+    }
+    if (!needs_clean) return src;
+
+    size_t out = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && out + 4 < dst_sz) {
+        unsigned char c = *p;
+        if (c < 0x80) {
+            dst[out++] = (char)*p++;
+        } else if ((c & 0xE0) == 0xC0 && p[1]) {
+            dst[out++] = (char)p[0];
+            dst[out++] = (char)p[1];
+            p += 2;
+        } else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+            unsigned int cp = ((unsigned int)(c & 0x0F) << 12) |
+                              ((unsigned int)(p[1] & 0x3F) << 6) |
+                              ((unsigned int)(p[2] & 0x3F));
+            if (cp == 0xFE0E || cp == 0xFE0F || cp == 0xFEFF ||
+                cp == 0x20E3 || (cp >= 0x200B && cp <= 0x200F) ||
+                (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F)) {
+                p += 3;
+                continue;
+            }
+            dst[out++] = (char)p[0];
+            dst[out++] = (char)p[1];
+            dst[out++] = (char)p[2];
+            p += 3;
+        } else if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            /* 4-byte UTF-8 no soportado por UCS-2 de vita2d_font ni por PGF -> omitir limpio */
+            p += 4;
+        } else {
+            p++;
+        }
+    }
+    dst[out] = '\0';
+    return dst;
+}
+
+static float ui_text_width_raw(float scale, const char *text)
+{
+    if (!text || !text[0]) return 0.0f;
+    char clean_buf[384];
+    const char *safe = sanitize_text_for_render(text, clean_buf, sizeof(clean_buf));
+    if (!safe[0]) return 0.0f;
+    if (!text_needs_pgf_fallback(safe)) {
+        int b = ui_scale_to_bucket(scale);
+        if (ui_fonts[b]) {
+            return (float)vita2d_font_text_width(ui_fonts[b], s_ui_font_px[b], safe);
+        }
+    }
+    if (font) {
+        return (float)vita2d_pgf_text_width(font, scale, safe);
+    }
+    return 0.0f;
+}
+
+static void ui_draw_text_raw(float x, float y, unsigned int color, float scale, const char *text)
+{
+    if (!text || !text[0]) return;
+    char clean_buf[384];
+    const char *safe = sanitize_text_for_render(text, clean_buf, sizeof(clean_buf));
+    if (!safe[0]) return;
+    if (!text_needs_pgf_fallback(safe)) {
+        int b = ui_scale_to_bucket(scale);
+        if (ui_fonts[b]) {
+            vita2d_font_draw_text(ui_fonts[b], (int)(x + 0.5f), (int)(y + 0.5f),
+                                  color, s_ui_font_px[b], safe);
+            return;
+        }
+    }
+    if (font) {
+        vita2d_pgf_draw_text(font, (int)(x + 0.5f), (int)(y + 0.5f), color, scale, safe);
+    }
+}
 
 typedef enum BtnIconId {
     BTN_ICON_CROSS = 0,
@@ -185,7 +337,7 @@ static float s_pill_cached_txt_w = 0.0f;
 
 static float pgf_text_width_cached(float scale, const char *text)
 {
-    if (!font || !text || !text[0]) return 0.0f;
+    if ((!ui_font && !font) || !text || !text[0]) return 0.0f;
     uint32_t h = 2166136261u;
     size_t len = 0;
     const unsigned char *p = (const unsigned char *)text;
@@ -195,7 +347,7 @@ static float pgf_text_width_cached(float scale, const char *text)
         len++;
     }
     if (*p != '\0') {
-        return (float)vita2d_pgf_text_width(font, scale, text);
+        return ui_text_width_raw(scale, text);
     }
     union { float f; uint32_t u; } sb;
     sb.f = scale;
@@ -206,7 +358,7 @@ static float pgf_text_width_cached(float scale, const char *text)
         memcmp(e->text, text, len + 1) == 0) {
         return e->width;
     }
-    float w = (float)vita2d_pgf_text_width(font, scale, text);
+    float w = ui_text_width_raw(scale, text);
     e->hash = h;
     e->scale = scale;
     e->width = w;
@@ -660,8 +812,7 @@ enum ShortsFocusButton {
     SHORTS_BTN_LIKE = 2,
     SHORTS_BTN_DISLIKE = 3,
     SHORTS_BTN_COMMENTS = 4,
-    SHORTS_BTN_SHARE = 5,
-    SHORTS_BTN_COUNT = 6
+    SHORTS_BTN_COUNT = 5
 };
 
 static int loaded_feed_view = -1;
@@ -690,6 +841,14 @@ static char shorts_meta_avatar_url[512] = {0};
 static unsigned char shorts_meta_avatar_buf[65536];
 static volatile int shorts_meta_avatar_bytes = 0;
 static vita2d_texture *player_author_avatar_tex = NULL;
+
+/* Foto de perfil de la cuenta Google/YouTube conectada (cabecera + barra inferior de Shorts) */
+static vita2d_texture *user_avatar_tex = NULL;
+static char user_account_name[64] = {0};
+static unsigned char user_avatar_buf[65536];
+static volatile int user_avatar_bytes = 0;
+static SceUID user_avatar_thread = -1;
+static volatile int user_avatar_state = 0; /* 0=idle, 1=cargando, 2=listo, -1=error */
 
 /* Precarga silenciosa en segundo plano del feed infinito de Shorts */
 static YoutubeVideo shorts_prefetch_buf[24];
@@ -819,6 +978,7 @@ static DecodedThumbStage subs_decoded_stage = { NULL, 0, 0 };
 static DecodedThumbStage history_decoded_stage = { NULL, 0, 0 };
 static DecodedThumbStage channel_decoded_stage = { NULL, 0, 0 };
 static DecodedThumbStage shorts_avatar_decoded_stage = { NULL, 0, 0 };
+static DecodedThumbStage user_avatar_decoded_stage = { NULL, 0, 0 };
 
 static uint8_t startup_thumb_attempted[ONLINE_VIDEO_CAPACITY];
 static unsigned int startup_thumbs_done = 0;
@@ -2122,6 +2282,69 @@ static void free_author_avatar_texture(void)
     }
 }
 
+static void free_user_avatar_texture(void)
+{
+    if (user_avatar_tex) {
+        vita2d_wait_rendering_done();
+        vita2d_free_texture(user_avatar_tex);
+        user_avatar_tex = NULL;
+    }
+    user_account_name[0] = '\0';
+    s_phone_ui_dirty = 1;
+}
+
+static int user_avatar_worker(SceSize args, void *arg)
+{
+    (void)args;
+    (void)arg;
+    char acc_name[64] = {0};
+    char acc_av_url[512] = {0};
+    user_avatar_bytes = 0;
+
+    if (youtube_fetch_account_profile(acc_name, sizeof(acc_name),
+                                      acc_av_url, sizeof(acc_av_url)) == 0) {
+        if (acc_name[0] != '\0') {
+            snprintf(user_account_name, sizeof(user_account_name), "%s", acc_name);
+        }
+        if (acc_av_url[0] != '\0') {
+            int bytes = http_get_binary(acc_av_url, user_avatar_buf, sizeof(user_avatar_buf));
+            if (bytes > 64) {
+                stage_decode_jpeg_on_worker(user_avatar_buf, bytes, 128, 128,
+                                            &user_avatar_decoded_stage, NULL);
+                user_avatar_bytes = bytes;
+                user_avatar_state = 2;
+                return 0;
+            }
+        }
+    }
+    user_avatar_state = -1;
+    return 0;
+}
+
+static void start_user_avatar_request(void)
+{
+    if (!youtube_is_logged_in()) return;
+    if (user_avatar_state == 1) return;
+    if (user_avatar_thread >= 0) {
+        sceKernelWaitThreadEnd(user_avatar_thread, NULL, NULL);
+        sceKernelDeleteThread(user_avatar_thread);
+        user_avatar_thread = -1;
+    }
+    user_avatar_state = 1;
+    user_avatar_bytes = 0;
+    user_avatar_thread = create_bg_worker_thread("VitaTubeUserAv", user_avatar_worker,
+                                                 180, 128 * 1024);
+    if (user_avatar_thread >= 0) {
+        if (sceKernelStartThread(user_avatar_thread, 0, NULL) < 0) {
+            sceKernelDeleteThread(user_avatar_thread);
+            user_avatar_thread = -1;
+            user_avatar_state = 0;
+        }
+    } else {
+        user_avatar_state = 0;
+    }
+}
+
 static YoutubeVideo *active_shorts_list(void)
 {
     return channel_shorts_active ? channel_page.shorts : online_videos;
@@ -2610,6 +2833,28 @@ static void update_player(void)
         sceKernelDeleteThread(home_more_thread);
         home_more_thread = -1;
     }
+    if (user_avatar_state == 2 || user_avatar_state == -1) {
+        int u_st = user_avatar_state;
+        user_avatar_state = 0;
+        if (user_avatar_thread >= 0) {
+            sceKernelWaitThreadEnd(user_avatar_thread, NULL, NULL);
+            sceKernelDeleteThread(user_avatar_thread);
+            user_avatar_thread = -1;
+        }
+        if (u_st == 2 && user_avatar_bytes > 64) {
+            if (user_avatar_tex) {
+                vita2d_wait_rendering_done();
+                vita2d_free_texture(user_avatar_tex);
+                user_avatar_tex = NULL;
+            }
+            user_avatar_tex = upload_staged_or_raw_thumbnail(
+                &user_avatar_decoded_stage, user_avatar_buf, user_avatar_bytes);
+            user_avatar_bytes = 0;
+            s_phone_ui_dirty = 1;
+        } else {
+            stage_free_decoded(&user_avatar_decoded_stage);
+        }
+    }
 
     /* Incorporar silenciosamente los nuevos Shorts precargados en segundo plano sin reiniciar la vista */
     if (shorts_prefetch_state == 2) {
@@ -2764,36 +3009,45 @@ static void update_player(void)
                     }
                 }
                 /* Si el Short vino de reel_watch_sequence con titulo generico, actualizar con el real */
-                if (s_watch_session.title[0] != '\0' &&
-                    (player_video_title[0] == '\0' || strcmp(player_video_title, "YouTube Short") == 0)) {
-                    snprintf(player_video_title, sizeof(player_video_title), "%s", s_watch_session.title);
-                    snprintf(s_watch_current_video.title, sizeof(s_watch_current_video.title), "%s", s_watch_session.title);
-                    if (active_view == 1 && shorts_index < online_video_count &&
-                        strcmp(online_videos[shorts_index].id, shorts_meta_video_id) == 0) {
-                        snprintf(online_videos[shorts_index].title,
-                                 sizeof(online_videos[shorts_index].title), "%s", s_watch_session.title);
+                if (s_watch_session.title[0] != '\0') {
+                    YoutubeVideo *list_sh = active_shorts_list();
+                    unsigned int total_sh = active_shorts_count();
+                    if (player_video_title[0] == '\0' || strcmp(player_video_title, "YouTube Short") == 0) {
+                        snprintf(player_video_title, sizeof(player_video_title), "%s", s_watch_session.title);
+                        snprintf(s_watch_current_video.title, sizeof(s_watch_current_video.title), "%s", s_watch_session.title);
+                    }
+                    if (list_sh && shorts_index < total_sh &&
+                        strcmp(list_sh[shorts_index].id, shorts_meta_video_id) == 0 &&
+                        (list_sh[shorts_index].title[0] == '\0' ||
+                         strcmp(list_sh[shorts_index].title, "YouTube Short") == 0)) {
+                        snprintf(list_sh[shorts_index].title,
+                                 sizeof(list_sh[shorts_index].title), "%s", s_watch_session.title);
                     }
                 }
                 if (shorts_meta_channel[0] == '\0' && s_watch_session.author[0] != '\0') {
                     snprintf(shorts_meta_channel, sizeof(shorts_meta_channel), "%s", s_watch_session.author);
                 }
                 if (s_watch_session.view_count > 0) {
+                    YoutubeVideo *list_sh = active_shorts_list();
+                    unsigned int total_sh = active_shorts_count();
                     player_video_views = s_watch_session.view_count;
                     s_watch_current_video.views = s_watch_session.view_count;
-                    if (active_view == 1 && shorts_index < online_video_count &&
-                        strcmp(online_videos[shorts_index].id, shorts_meta_video_id) == 0) {
-                        online_videos[shorts_index].views = s_watch_session.view_count;
+                    if (list_sh && shorts_index < total_sh &&
+                        strcmp(list_sh[shorts_index].id, shorts_meta_video_id) == 0) {
+                        list_sh[shorts_index].views = s_watch_session.view_count;
                     }
                 }
             }
             if (shorts_meta_channel[0] != '\0') {
+                YoutubeVideo *list_sh = active_shorts_list();
+                unsigned int total_sh = active_shorts_count();
                 snprintf(player_video_author, sizeof(player_video_author), "%s", shorts_meta_channel);
                 snprintf(s_watch_current_video.channel, sizeof(s_watch_current_video.channel), "%s", shorts_meta_channel);
                 player_is_subscribed = youtube_is_channel_subscribed(player_video_author);
-                if (active_view == 1 && shorts_index < online_video_count &&
-                    strcmp(online_videos[shorts_index].id, shorts_meta_video_id) == 0) {
-                    snprintf(online_videos[shorts_index].channel,
-                             sizeof(online_videos[shorts_index].channel), "%s", shorts_meta_channel);
+                if (list_sh && shorts_index < total_sh &&
+                    strcmp(list_sh[shorts_index].id, shorts_meta_video_id) == 0) {
+                    snprintf(list_sh[shorts_index].channel,
+                             sizeof(list_sh[shorts_index].channel), "%s", shorts_meta_channel);
                 }
             }
             if (shorts_meta_avatar_bytes > 64) {
@@ -2900,6 +3154,52 @@ watch_tracking_done: ;
             sceKernelWaitThreadEnd(player_thread, NULL, NULL);
             sceKernelDeleteThread(player_thread);
             player_thread = -1;
+        }
+        /* Aplicar de inmediato titulo, autor, duracion y vistas capturados de /player
+         * (evita que los Shorts de reel_watch_sequence se queden mostrando "YouTube Short") */
+        {
+            char pd_title[128] = {0};
+            char pd_author[96] = {0};
+            unsigned int pd_dur = 0;
+            unsigned long pd_views = 0;
+            if (youtube_get_last_player_details(player_video_id,
+                                                pd_title, sizeof(pd_title),
+                                                pd_author, sizeof(pd_author),
+                                                &pd_dur, &pd_views)) {
+                YoutubeVideo *list_sh = active_shorts_list();
+                unsigned int total_sh = active_shorts_count();
+                int match_short = (list_sh && shorts_index < total_sh &&
+                                   strcmp(list_sh[shorts_index].id, player_video_id) == 0);
+                if (pd_title[0] != '\0' &&
+                    (player_video_title[0] == '\0' || strcmp(player_video_title, "YouTube Short") == 0)) {
+                    snprintf(player_video_title, sizeof(player_video_title), "%s", pd_title);
+                    snprintf(s_watch_current_video.title, sizeof(s_watch_current_video.title), "%s", pd_title);
+                    if (match_short) {
+                        snprintf(list_sh[shorts_index].title, sizeof(list_sh[shorts_index].title), "%s", pd_title);
+                    }
+                    s_phone_ui_dirty = 1;
+                }
+                if (pd_author[0] != '\0' &&
+                    (player_video_author[0] == '\0' || strcmp(player_video_author, "YouTube Shorts") == 0)) {
+                    snprintf(player_video_author, sizeof(player_video_author), "%s", pd_author);
+                    snprintf(s_watch_current_video.channel, sizeof(s_watch_current_video.channel), "%s", pd_author);
+                    player_is_subscribed = youtube_is_channel_subscribed(player_video_author);
+                    if (match_short) {
+                        snprintf(list_sh[shorts_index].channel, sizeof(list_sh[shorts_index].channel), "%s", pd_author);
+                    }
+                    s_phone_ui_dirty = 1;
+                }
+                if (pd_dur > 0 && (player_video_duration == 0 || player_video_duration == 45)) {
+                    player_video_duration = pd_dur;
+                    s_watch_current_video.duration = pd_dur;
+                    if (match_short) list_sh[shorts_index].duration = pd_dur;
+                }
+                if (pd_views > 0) {
+                    player_video_views = pd_views;
+                    s_watch_current_video.views = pd_views;
+                    if (match_short) list_sh[shorts_index].views = pd_views;
+                }
+            }
         }
         player_error_msg[0] = '\0';
         status_message = "Reproduciendo video";
@@ -3872,15 +4172,13 @@ static void submit_account(void)
 static void draw_text(float x, float y, unsigned int color, float scale,
                       const char *text)
 {
-    if (font) {
-        vita2d_pgf_draw_text(font, x, y, color, scale, text);
-    }
+    ui_draw_text_raw(x, y, color, scale, text);
 }
 
 static void draw_text_with_buttons(float x, float y, unsigned int color, float scale,
                                    const char *text)
 {
-    if (!font || !text) return;
+    if ((!ui_font && !font) || !text) return;
 
     /* Determinar si el color de texto es oscuro (ej. boton blanco) para invertir el tinte del icono */
     unsigned int r = color & 0xFF;
@@ -3896,7 +4194,7 @@ static void draw_text_with_buttons(float x, float y, unsigned int color, float s
     while (*p) {
         const char *br = strchr(p, '[');
         if (!br) {
-            vita2d_pgf_draw_text(font, cur_x, y, color, scale, p);
+            ui_draw_text_raw(cur_x, y, color, scale, p);
             break;
         }
 
@@ -3905,7 +4203,7 @@ static void draw_text_with_buttons(float x, float y, unsigned int color, float s
             if (len >= sizeof(seg)) len = sizeof(seg) - 1;
             memcpy(seg, p, len);
             seg[len] = '\0';
-            vita2d_pgf_draw_text(font, cur_x, y, color, scale, seg);
+            ui_draw_text_raw(cur_x, y, color, scale, seg);
             cur_x += pgf_text_width_cached(scale, seg);
         }
 
@@ -3964,15 +4262,15 @@ static void draw_text_with_buttons(float x, float y, unsigned int color, float s
                 }
                 cur_x += draw_w + 3.0f;
             } else if (fallback) {
-                vita2d_pgf_draw_text(font, cur_x, y, color, scale, fallback);
-                cur_x += (float)vita2d_pgf_text_width(font, scale, fallback);
+                ui_draw_text_raw(cur_x, y, color, scale, fallback);
+                cur_x += pgf_text_width_cached(scale, fallback);
             }
             p = br + tok_len;
         } else {
             /* Corchete normal que no es un token de boton */
             char ch[2] = { '[', '\0' };
-            vita2d_pgf_draw_text(font, cur_x, y, color, scale, ch);
-            cur_x += (float)vita2d_pgf_text_width(font, scale, ch);
+            ui_draw_text_raw(cur_x, y, color, scale, ch);
+            cur_x += pgf_text_width_cached(scale, ch);
             p = br + 1;
         }
     }
@@ -4213,6 +4511,29 @@ static void draw_rounded_corner_mask(float x, float y, float w, float h, float r
     }
 }
 
+static void draw_user_avatar_circle(float cx, float cy, float r, unsigned int mask_bg)
+{
+    if (user_avatar_tex) {
+        float tw = (float)vita2d_texture_get_width(user_avatar_tex);
+        float th = (float)vita2d_texture_get_height(user_avatar_tex);
+        if (tw > 0.0f && th > 0.0f) {
+            float d = r * 2.0f;
+            vita2d_draw_texture_scale(user_avatar_tex, cx - r, cy - r, d / tw, d / th);
+            draw_rounded_corner_mask(cx - r, cy - r, d, d, r, mask_bg);
+            return;
+        }
+    }
+    draw_aa_fill_circle(cx, cy, r, RGBA8(220, 85, 20, 255));
+    char init_ch[2] = { 'A', '\0' };
+    if (user_account_name[0] && isalnum((unsigned char)user_account_name[0])) {
+        init_ch[0] = (char)toupper((unsigned char)user_account_name[0]);
+    } else if (youtube_is_logged_in() && youtube_username()[0]) {
+        init_ch[0] = 'U';
+    }
+    float iw = (ui_font || font) ? pgf_text_width_cached(0.65f, init_ch) : 9.0f;
+    draw_text(cx - iw * 0.5f, cy + 5.5f, RGBA8(255, 255, 255, 255), 0.65f, init_ch);
+}
+
 static void draw_sidebar_icon(unsigned int index, float y, unsigned int color, int filled)
 {
     float cx = 28.0f;
@@ -4274,63 +4595,271 @@ static void shorten_title(const char *source, char *target,
     target[max_len + 3] = 0;
 }
 
+static float draw_vector_emoji(float x, float y, float scale, unsigned int cp)
+{
+    float s = scale / 0.60f;
+    if (s < 0.70f) s = 0.70f;
+    if (s > 1.80f) s = 1.80f;
+
+    /* 1. Control de videojuegos 🎮 / 🕹️ */
+    if (cp == 0x1F3AE || cp == 0x1F579) {
+        float w = 16.0f * s, h = 11.0f * s, ey = y - 10.0f * s;
+        draw_rounded_rectangle(x, ey, w, h, 3.5f * s, RGBA8(142, 68, 173, 255));
+        vita2d_draw_rectangle(x + 2.5f * s, ey + 4.0f * s, 5.0f * s, 2.0f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_rectangle(x + 4.0f * s, ey + 2.5f * s, 2.0f * s, 5.0f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_fill_circle(x + w - 4.0f * s, ey + 3.8f * s, 1.0f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_fill_circle(x + w - 2.3f * s, ey + 5.6f * s, 1.0f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_fill_circle(x + w - 5.7f * s, ey + 5.6f * s, 1.0f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_fill_circle(x + w - 4.0f * s, ey + 7.4f * s, 1.0f * s, RGBA8(255, 255, 255, 255));
+        return w + 3.0f * s;
+    }
+
+    /* 2. Circulos de color 🔴🟠🟡🟢🔵🟣⚫⚪ */
+    if (cp == 0x1F534 || cp == 0x1F535 || (cp >= 0x1F7E0 && cp <= 0x1F7E4) ||
+        cp == 0x26AB || cp == 0x26AA) {
+        unsigned int col = RGBA8(235, 35, 45, 255);
+        if (cp == 0x1F7E0) col = RGBA8(245, 130, 32, 255);
+        else if (cp == 0x1F7E1) col = RGBA8(250, 210, 40, 255);
+        else if (cp == 0x1F7E2) col = RGBA8(46, 204, 113, 255);
+        else if (cp == 0x1F535) col = RGBA8(52, 152, 219, 255);
+        else if (cp == 0x1F7E3) col = RGBA8(155, 89, 182, 255);
+        else if (cp == 0x1F7E4) col = RGBA8(150, 95, 55, 255);
+        else if (cp == 0x26AB)  col = RGBA8(45, 45, 52, 255);
+        else if (cp == 0x26AA)  col = RGBA8(235, 235, 240, 255);
+        float r = 4.8f * s;
+        draw_aa_fill_circle(x + r, y - 5.2f * s, r, col);
+        return r * 2.0f + 3.0f * s;
+    }
+
+    /* 3. Fuego 🔥 */
+    if (cp == 0x1F525) {
+        float r = 5.0f * s;
+        draw_aa_fill_circle(x + r, y - 4.2f * s, r, RGBA8(255, 95, 10, 255));
+        vita2d_draw_fill_circle(x + r, y - 7.8f * s, 3.0f * s, RGBA8(255, 135, 15, 255));
+        draw_aa_fill_circle(x + r, y - 3.6f * s, 2.8f * s, RGBA8(255, 225, 45, 255));
+        return r * 2.0f + 3.0f * s;
+    }
+
+    /* 4. Corazones ❤️🧡💛💚💙💜🖤🤍💔💕💖💘 */
+    if (cp == 0x2764 || cp == 0x2665 || cp == 0x2763 ||
+        (cp >= 0x1F493 && cp <= 0x1F49F) || cp == 0x1F5A4 ||
+        cp == 0x1F9E1 || cp == 0x1F90D || cp == 0x1F90E ||
+        (cp >= 0x1FA75 && cp <= 0x1FA77)) {
+        unsigned int col = RGBA8(235, 40, 65, 255);
+        if (cp == 0x1F9E1) col = RGBA8(255, 135, 30, 255);
+        else if (cp == 0x1F49B) col = RGBA8(250, 215, 40, 255);
+        else if (cp == 0x1F49A) col = RGBA8(50, 200, 100, 255);
+        else if (cp == 0x1F499 || cp == 0x1FA75) col = RGBA8(55, 155, 240, 255);
+        else if (cp == 0x1F49C) col = RGBA8(165, 85, 215, 255);
+        else if (cp == 0x1F5A4) col = RGBA8(60, 60, 68, 255);
+        else if (cp == 0x1F90D) col = RGBA8(245, 245, 250, 255);
+        else if (cp == 0x1FA77 || cp == 0x1F497 || cp == 0x1F496) col = RGBA8(255, 105, 165, 255);
+        float cx = x + 5.5f * s, cy = y - 5.5f * s;
+        draw_aa_fill_circle(cx - 2.4f * s, cy - 1.4f * s, 3.0f * s, col);
+        draw_aa_fill_circle(cx + 2.4f * s, cy - 1.4f * s, 3.0f * s, col);
+        vita2d_draw_rectangle(cx - 3.6f * s, cy - 0.5f * s, 7.2f * s, 2.5f * s, col);
+        vita2d_draw_rectangle(cx - 2.2f * s, cy + 1.5f * s, 4.4f * s, 2.0f * s, col);
+        vita2d_draw_rectangle(cx - 1.0f * s, cy + 3.0f * s, 2.0f * s, 1.4f * s, col);
+        return 12.5f * s;
+    }
+
+    /* 5. Trofeo / Corona / Medallas 🏆👑🥇🥈🥉 */
+    if (cp == 0x1F3C6 || cp == 0x1F451 || (cp >= 0x1F947 && cp <= 0x1F949)) {
+        unsigned int col = (cp == 0x1F948) ? RGBA8(195, 205, 215, 255)
+                         : (cp == 0x1F949) ? RGBA8(205, 130, 65, 255)
+                         : RGBA8(250, 200, 35, 255);
+        draw_rounded_rectangle(x + 1.0f * s, y - 9.5f * s, 9.5f * s, 6.5f * s, 2.0f * s, col);
+        vita2d_draw_rectangle(x + 4.5f * s, y - 3.0f * s, 2.5f * s, 2.2f * s, col);
+        vita2d_draw_rectangle(x + 2.5f * s, y - 1.2f * s, 6.5f * s, 1.5f * s, col);
+        return 12.5f * s;
+    }
+
+    /* 6. Estrella / Destellos ⭐🌟✨💫 */
+    if (cp == 0x2B50 || cp == 0x2605 || cp == 0x1F31F || cp == 0x2728 || cp == 0x1F4AB) {
+        float cx = x + 5.2f * s, cy = y - 5.2f * s;
+        unsigned int col = RGBA8(255, 215, 45, 255);
+        vita2d_draw_rectangle(cx - 1.2f * s, cy - 4.8f * s, 2.4f * s, 9.6f * s, col);
+        vita2d_draw_rectangle(cx - 4.8f * s, cy - 1.2f * s, 9.6f * s, 2.4f * s, col);
+        draw_aa_fill_circle(cx, cy, 2.8f * s, RGBA8(255, 238, 120, 255));
+        return 12.0f * s;
+    }
+
+    /* 7. Check verde ✅ */
+    if (cp == 0x2705) {
+        float sz = 10.5f * s, ey = y - 9.8f * s;
+        draw_rounded_rectangle(x, ey, sz, sz, 2.5f * s, RGBA8(40, 195, 85, 255));
+        vita2d_draw_line(x + 2.2f * s, ey + 5.4f * s, x + 4.5f * s, ey + 7.8f * s, RGBA8(255, 255, 255, 255));
+        vita2d_draw_line(x + 4.5f * s, ey + 7.8f * s, x + 8.4f * s, ey + 2.8f * s, RGBA8(255, 255, 255, 255));
+        return sz + 3.0f * s;
+    }
+
+    /* 8. Cruz roja ❌ / ❎ */
+    if (cp == 0x274C || cp == 0x274E) {
+        float sz = 9.0f * s, ey = y - 9.0f * s;
+        unsigned int col = (cp == 0x274C) ? RGBA8(235, 50, 60, 255) : RGBA8(45, 195, 90, 255);
+        vita2d_draw_line(x + 1.0f * s, ey + 1.0f * s, x + sz, ey + sz, col);
+        vita2d_draw_line(x + 1.0f * s, ey + 2.0f * s, x + sz - 1.0f * s, ey + sz, col);
+        vita2d_draw_line(x + sz, ey + 1.0f * s, x + 1.0f * s, ey + sz, col);
+        vita2d_draw_line(x + sz - 1.0f * s, ey + 1.0f * s, x + 1.0f * s, ey + sz - 1.0f * s, col);
+        return sz + 3.5f * s;
+    }
+
+    /* 9. Alerta ⚠️ / Rayo ⚡ / Nieve ❄️ / Calavera 💀☠️ */
+    if (cp == 0x26A0) {
+        draw_rounded_rectangle(x + 0.5f * s, y - 9.8f * s, 10.5f * s, 9.8f * s, 2.5f * s, RGBA8(245, 195, 30, 255));
+        vita2d_draw_rectangle(x + 4.8f * s, y - 8.0f * s, 1.8f * s, 4.2f * s, RGBA8(20, 20, 20, 255));
+        vita2d_draw_rectangle(x + 4.8f * s, y - 2.6f * s, 1.8f * s, 1.6f * s, RGBA8(20, 20, 20, 255));
+        return 13.0f * s;
+    }
+    if (cp == 0x26A1) {
+        unsigned int col = RGBA8(255, 215, 30, 255);
+        vita2d_draw_rectangle(x + 4.0f * s, y - 10.0f * s, 3.5f * s, 4.5f * s, col);
+        vita2d_draw_rectangle(x + 2.0f * s, y - 6.0f * s, 6.5f * s, 2.2f * s, col);
+        vita2d_draw_rectangle(x + 3.2f * s, y - 4.0f * s, 3.5f * s, 4.2f * s, col);
+        return 11.0f * s;
+    }
+    if (cp == 0x2744) {
+        float cx = x + 5.0f * s, cy = y - 5.2f * s;
+        unsigned int col = RGBA8(105, 210, 255, 255);
+        vita2d_draw_line(cx - 4.5f * s, cy, cx + 4.5f * s, cy, col);
+        vita2d_draw_line(cx, cy - 4.5f * s, cx, cy + 4.5f * s, col);
+        vita2d_draw_line(cx - 3.2f * s, cy - 3.2f * s, cx + 3.2f * s, cy + 3.2f * s, col);
+        vita2d_draw_line(cx - 3.2f * s, cy + 3.2f * s, cx + 3.2f * s, cy - 3.2f * s, col);
+        return 12.0f * s;
+    }
+    if (cp == 0x1F480 || cp == 0x2620) {
+        float r = 4.6f * s, cx = x + r + 0.5f * s, cy = y - 5.5f * s;
+        draw_aa_fill_circle(cx, cy, r, RGBA8(235, 238, 245, 255));
+        vita2d_draw_rectangle(cx - 2.6f * s, cy + 2.5f * s, 5.2f * s, 2.5f * s, RGBA8(235, 238, 245, 255));
+        vita2d_draw_fill_circle(cx - 1.7f * s, cy - 0.5f * s, 1.2f * s, RGBA8(20, 20, 25, 255));
+        vita2d_draw_fill_circle(cx + 1.7f * s, cy - 0.5f * s, 1.2f * s, RGBA8(20, 20, 25, 255));
+        return r * 2.0f + 3.5f * s;
+    }
+
+    /* 10. Caritas / Expresiones 😂🤣😭😱😡😎😍🤔😁... */
+    if ((cp >= 0x1F600 && cp <= 0x1F64F) || (cp >= 0x1F910 && cp <= 0x1F92F) ||
+        (cp >= 0x1F970 && cp <= 0x1F97A)) {
+        float r = 5.2f * s, cx = x + r, cy = y - 5.2f * s;
+        unsigned int face_col = RGBA8(255, 208, 45, 255);
+        if (cp == 0x1F620 || cp == 0x1F621 || cp == 0x1F92C) face_col = RGBA8(235, 65, 50, 255);
+        else if (cp == 0x1F976) face_col = RGBA8(110, 195, 255, 255);
+        draw_aa_fill_circle(cx, cy, r, face_col);
+        if (cp == 0x1F60E) {
+            /* 😎 Lentes oscuros */
+            vita2d_draw_rectangle(cx - 4.0f * s, cy - 2.2f * s, 3.4f * s, 2.2f * s, RGBA8(20, 20, 25, 255));
+            vita2d_draw_rectangle(cx + 0.6f * s, cy - 2.2f * s, 3.4f * s, 2.2f * s, RGBA8(20, 20, 25, 255));
+            vita2d_draw_rectangle(cx - 0.8f * s, cy - 1.7f * s, 1.6f * s, 0.9f * s, RGBA8(20, 20, 25, 255));
+        } else if (cp == 0x1F60D || cp == 0x1F970) {
+            /* 😍 Ojos de corazon */
+            draw_aa_fill_circle(cx - 1.9f * s, cy - 1.2f * s, 1.4f * s, RGBA8(230, 35, 60, 255));
+            draw_aa_fill_circle(cx + 1.9f * s, cy - 1.2f * s, 1.4f * s, RGBA8(230, 35, 60, 255));
+        } else {
+            draw_aa_fill_circle(cx - 1.9f * s, cy - 1.3f * s, 1.0f * s, RGBA8(30, 25, 20, 255));
+            draw_aa_fill_circle(cx + 1.9f * s, cy - 1.3f * s, 1.0f * s, RGBA8(30, 25, 20, 255));
+        }
+        if (cp == 0x1F602 || cp == 0x1F923 || cp == 0x1F62D || cp == 0x1F622) {
+            /* Lagrimas azules */
+            draw_aa_fill_circle(cx - 3.6f * s, cy + 0.6f * s, 1.2f * s, RGBA8(60, 175, 255, 255));
+            draw_aa_fill_circle(cx + 3.6f * s, cy + 0.6f * s, 1.2f * s, RGBA8(60, 175, 255, 255));
+        }
+        if (cp == 0x1F631 || cp == 0x1F62E || cp == 0x1F632 || cp == 0x1F92F) {
+            draw_aa_fill_circle(cx, cy + 2.0f * s, 1.7f * s, RGBA8(35, 25, 20, 255));
+        } else {
+            vita2d_draw_rectangle(cx - 2.3f * s, cy + 1.6f * s, 4.6f * s, 1.4f * s, RGBA8(40, 30, 20, 255));
+        }
+        return r * 2.0f + 3.0f * s;
+    }
+
+    /* 11. Explosion 💥 / Diamante 💎 / Cohete 🚀 / Musica 🎵🎶 / Pulgar 👍👎 */
+    if (cp == 0x1F4A5) {
+        draw_aa_fill_circle(x + 5.2f * s, y - 5.2f * s, 5.0f * s, RGBA8(255, 110, 20, 255));
+        draw_aa_fill_circle(x + 5.2f * s, y - 5.2f * s, 2.8f * s, RGBA8(255, 230, 60, 255));
+        return 12.5f * s;
+    }
+    if (cp == 0x1F48E) {
+        draw_rounded_rectangle(x + 1.0f * s, y - 9.0f * s, 9.0f * s, 7.5f * s, 2.0f * s, RGBA8(80, 210, 255, 255));
+        return 12.0f * s;
+    }
+    if (cp == 0x1F3B5 || cp == 0x1F3B6) {
+        unsigned int col = RGBA8(95, 205, 255, 255);
+        draw_aa_fill_circle(x + 3.0f * s, y - 2.2f * s, 2.2f * s, col);
+        vita2d_draw_rectangle(x + 4.4f * s, y - 9.5f * s, 1.5f * s, 7.5f * s, col);
+        vita2d_draw_rectangle(x + 4.4f * s, y - 9.5f * s, 4.5f * s, 1.8f * s, col);
+        return 11.0f * s;
+    }
+    if (cp == 0x1F44D || cp == 0x1F44E) {
+        draw_rounded_rectangle(x + 1.0f * s, y - 8.5f * s, 8.5f * s, 7.0f * s, 2.5f * s, RGBA8(255, 205, 65, 255));
+        return 11.5f * s;
+    }
+
+    /* Cualquier otro emoji 4-byte poco comun: omitir limpiamente sin mostrar '_' ni caja azul */
+    return 0.0f;
+}
+
 static void draw_title_with_emojis(float x, float y, unsigned int color, float scale, const char *text)
 {
-    if (!font || !text || !text[0]) return;
+    if ((!ui_font && !font) || !text || !text[0]) return;
 
     float cur_x = x;
-    char buffer[128];
+    char buffer[160];
     unsigned int buf_len = 0;
     const unsigned char *p = (const unsigned char *)text;
 
     while (*p) {
-        if (*p >= 0xF0 && *p <= 0xF4 && *(p + 1) && *(p + 2) && *(p + 3)) {
-            unsigned int codepoint = (((unsigned int)(p[0] & 0x07)) << 18) |
-                                     (((unsigned int)(p[1] & 0x3F)) << 12) |
-                                     (((unsigned int)(p[2] & 0x3F)) << 6) |
-                                     ((unsigned int)(p[3] & 0x3F));
+        unsigned int emoji_cp = 0;
+        int skip_bytes = 0;
+
+        if (*p >= 0xF0 && *p <= 0xF4 && p[1] && p[2] && p[3]) {
+            emoji_cp = (((unsigned int)(p[0] & 0x07)) << 18) |
+                       (((unsigned int)(p[1] & 0x3F)) << 12) |
+                       (((unsigned int)(p[2] & 0x3F)) << 6) |
+                       ((unsigned int)(p[3] & 0x3F));
+            skip_bytes = 4;
+            /* Omitir modificadores de tono de piel (1F3FB..1F3FF) sin dibujar nada */
+            if (emoji_cp >= 0x1F3FB && emoji_cp <= 0x1F3FF) {
+                p += 4;
+                continue;
+            }
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            unsigned int cp3 = ((unsigned int)(p[0] & 0x0F) << 12) |
+                               ((unsigned int)(p[1] & 0x3F) << 6) |
+                               ((unsigned int)(p[2] & 0x3F));
+            /* Ignorar selectores de variacion / ZWJ invisibles que causan '_' */
+            if (cp3 == 0xFE0E || cp3 == 0xFE0F || cp3 == 0xFEFF ||
+                cp3 == 0x20E3 || (cp3 >= 0x200B && cp3 <= 0x200F)) {
+                p += 3;
+                continue;
+            }
+            if (cp3 == 0x2764 || cp3 == 0x2665 || cp3 == 0x2763 ||
+                cp3 == 0x2B50 || cp3 == 0x2605 || cp3 == 0x2728 ||
+                cp3 == 0x2705 || cp3 == 0x274C || cp3 == 0x274E ||
+                cp3 == 0x26A0 || cp3 == 0x26A1 || cp3 == 0x2744 ||
+                cp3 == 0x2620 || cp3 == 0x26AA || cp3 == 0x26AB) {
+                emoji_cp = cp3;
+                skip_bytes = 3;
+            }
+        }
+
+        if (skip_bytes > 0) {
             if (buf_len > 0) {
                 buffer[buf_len] = 0;
-                vita2d_pgf_draw_text(font, (int)cur_x, (int)y, color, scale, buffer);
+                ui_draw_text_raw(cur_x, y, color, scale, buffer);
                 cur_x += pgf_text_width_cached(scale, buffer);
                 buf_len = 0;
             }
-
-            p += 4;
-
-            if (codepoint == 0x1F3AE) {
-                /* 🎮 Control morado de videojuegos (estilo YouTube TV) */
-                float w = 17.0f * (scale / 0.60f);
-                float h = 11.5f * (scale / 0.60f);
-                float ey = y - 10.5f * (scale / 0.60f);
-                draw_rounded_rectangle(cur_x, ey, w, h, 3.5f, RGBA8(142, 68, 173, 255));
-                vita2d_draw_rectangle(cur_x + 2.0f, ey - 1.0f, 3.0f, 1.0f, RGBA8(115, 50, 140, 255));
-                vita2d_draw_rectangle(cur_x + w - 5.0f, ey - 1.0f, 3.0f, 1.0f, RGBA8(115, 50, 140, 255));
-                vita2d_draw_rectangle(cur_x + 3.0f, ey + 4.0f, 5.0f, 2.0f, RGBA8(255, 255, 255, 255));
-                vita2d_draw_rectangle(cur_x + 4.5f, ey + 2.5f, 2.0f, 5.0f, RGBA8(255, 255, 255, 255));
-                vita2d_draw_fill_circle(cur_x + w - 4.5f, ey + 3.5f, 0.9f, RGBA8(255, 255, 255, 255));
-                vita2d_draw_fill_circle(cur_x + w - 2.5f, ey + 5.5f, 0.9f, RGBA8(255, 255, 255, 255));
-                vita2d_draw_fill_circle(cur_x + w - 6.5f, ey + 5.5f, 0.9f, RGBA8(255, 255, 255, 255));
-                vita2d_draw_fill_circle(cur_x + w - 4.5f, ey + 7.5f, 0.9f, RGBA8(255, 255, 255, 255));
-                cur_x += w + 4.0f;
-            } else if (codepoint == 0x1F534) {
-                /* 🔴 Circulo rojo directo */
-                float r = 5.0f * (scale / 0.60f);
-                vita2d_draw_fill_circle(cur_x + r, y - 5.0f, r, RGBA8(235, 30, 40, 255));
-                cur_x += r * 2.0f + 4.0f;
-            } else if (codepoint == 0x1F525) {
-                /* 🔥 Fuego */
-                draw_rounded_rectangle(cur_x + 1.0f, y - 10.0f, 9.0f, 10.0f, 3.0f, RGBA8(255, 100, 0, 255));
-                vita2d_draw_fill_circle(cur_x + 5.5f, y - 4.0f, 2.5f, RGBA8(255, 220, 0, 255));
-                cur_x += 13.0f;
-            } else if (codepoint == 0x1F3C6 || codepoint == 0x1F31F) {
-                /* 🏆 Trofeo / Estrella */
-                draw_rounded_rectangle(cur_x + 1.0f, y - 10.0f, 9.0f, 10.0f, 2.0f, RGBA8(255, 200, 0, 255));
-                cur_x += 13.0f;
-            } else {
-                draw_rounded_rectangle(cur_x, y - 9.0f, 10.0f, 9.0f, 2.0f, RGBA8(120, 140, 200, 255));
-                cur_x += 14.0f;
+            p += skip_bytes;
+            /* Consumir selector FE0F/FE0E o tono de piel pegado al emoji */
+            while ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+                unsigned int nxt = ((unsigned int)(p[0] & 0x0F) << 12) |
+                                   ((unsigned int)(p[1] & 0x3F) << 6) |
+                                   ((unsigned int)(p[2] & 0x3F));
+                if (nxt == 0xFE0E || nxt == 0xFE0F || nxt == 0x200D || nxt == 0x20E3) {
+                    p += 3;
+                } else {
+                    break;
+                }
             }
+            cur_x += draw_vector_emoji(cur_x, y, scale, emoji_cp);
         } else {
             if (buf_len + 1 < sizeof(buffer)) {
                 buffer[buf_len++] = (char)*p;
@@ -4341,7 +4870,7 @@ static void draw_title_with_emojis(float x, float y, unsigned int color, float s
 
     if (buf_len > 0) {
         buffer[buf_len] = 0;
-        vita2d_pgf_draw_text(font, (int)cur_x, (int)y, color, scale, buffer);
+        ui_draw_text_raw(cur_x, y, color, scale, buffer);
     }
 }
 
@@ -4570,7 +5099,7 @@ static void draw_card(unsigned int row, unsigned int column)
             vita2d_draw_fill_circle(cx, av_cy, av_r, RGBA8(52, 95, 175, 255));
             char ci[2] = { card_video->title[0] ? (char)toupper((unsigned char)card_video->title[0]) : 'C', '\0' };
             float iscale = shelf_active ? 1.55f : 1.80f;
-            float iw = font ? (float)vita2d_pgf_text_width(font, iscale, ci) : 24.0f;
+            float iw = (ui_font || font) ? pgf_text_width_cached(iscale, ci) : 24.0f;
             draw_text(cx - iw * 0.5f, av_cy + (shelf_active ? 14.0f : 18.0f),
                       RGBA8(255, 255, 255, 255), iscale, ci);
         }
@@ -4582,19 +5111,19 @@ static void draw_card(unsigned int row, unsigned int column)
 
         char ch_name[34];
         shorten_title(card_video->title[0] ? card_video->title : "Canal", ch_name, sizeof(ch_name));
-        float nw = font ? pgf_text_width_cached(name_scale, ch_name) : 90.0f;
+        float nw = (ui_font || font) ? pgf_text_width_cached(name_scale, ch_name) : 90.0f;
         draw_title_with_emojis(cx - nw * 0.5f, name_y, RGBA8(255, 255, 255, 255), name_scale, ch_name);
 
         if (card_video->channel[0]) {
             char ch_h[36];
             shorten_title(card_video->channel, ch_h, sizeof(ch_h));
-            float hw = font ? pgf_text_width_cached(handle_scale, ch_h) : 70.0f;
+            float hw = (ui_font || font) ? pgf_text_width_cached(handle_scale, ch_h) : 70.0f;
             draw_text(cx - hw * 0.5f, handle_y, RGBA8(170, 173, 182, 255), handle_scale, ch_h);
         }
         if (card_video->published[0]) {
             char ch_s[36];
             shorten_title(card_video->published, ch_s, sizeof(ch_s));
-            float sw = font ? (float)vita2d_pgf_text_width(font, subs_scale, ch_s) : 80.0f;
+            float sw = (ui_font || font) ? pgf_text_width_cached(subs_scale, ch_s) : 80.0f;
             draw_text(cx - sw * 0.5f, subs_y, RGBA8(150, 153, 162, 255), subs_scale, ch_s);
         }
         return;
@@ -5031,7 +5560,7 @@ static void draw_search_view(void)
         }
 
         unsigned int b_color = is_btn_focused ? RGBA8(15, 15, 15, 255) : RGBA8(210, 210, 210, 255);
-        float lw = font ? (float)vita2d_pgf_text_width(font, 0.56f, btn_labels[b]) : 50.0f;
+        float lw = (ui_font || font) ? pgf_text_width_cached(0.56f, btn_labels[b]) : 50.0f;
         float tx_off = (btn_w[b] - lw) * 0.5f;
         if (tx_off < 4.0f) tx_off = 4.0f;
         draw_text(btn_x[b] + tx_off, by + 22.0f, b_color, 0.56f, btn_labels[b]);
@@ -5193,6 +5722,15 @@ void home_init(void)
 {
     log_event("home_init");
     font = vita2d_load_default_pgf();
+    int loaded_buckets = 0;
+    for (int i = 0; i < UI_FONT_BUCKET_COUNT; i++) {
+        ui_fonts[i] = vita2d_load_font_mem(g_ui_font_ttf, g_ui_font_ttf_size);
+        if (ui_fonts[i]) loaded_buckets++;
+    }
+    ui_font = (loaded_buckets == UI_FONT_BUCKET_COUNT) ? 1 : 0;
+    int test_w = (ui_font && ui_fonts[5]) ? vita2d_font_text_width(ui_fonts[5], s_ui_font_px[5], "VitaTube") : -1;
+    vt_log(VT_LOG_INFO, "[UI] Fuente FreeType DejaVuSans (mem): %d/%d buckets (test_w=%d)",
+           loaded_buckets, UI_FONT_BUCKET_COUNT, test_w);
     load_button_icons();
     init_gxm_helper_textures();
     selected_row = 0;
@@ -5255,6 +5793,7 @@ void home_init(void)
     player_show_channel_card = 0;
     load_recent_searches();
     start_startup_request();
+    start_user_avatar_request();
     if (suggestions_thread < 0) {
         suggestions_worker_state = 0;
         suggestions_thread = create_bg_worker_thread("VitaTubeSuggestions", suggestions_worker,
@@ -5745,6 +6284,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             subs_video_count = 0;
             subs_worker_state = 0;
             start_startup_request();
+            start_user_avatar_request();
             if (active_view == 3) {
                 start_subs_request();
             }
@@ -5763,6 +6303,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             audio_play_select();
             if (youtube_is_logged_in()) {
                 youtube_logout();
+                free_user_avatar_texture();
                 subs_video_count = 0;
                 subs_worker_state = 0;
                 status_message = "Sesion cerrada";
@@ -5779,6 +6320,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                 if (ty >= 316 && ty <= 376 && tx >= 176 && tx <= 444) {
                     audio_play_select();
                     youtube_logout();
+                    free_user_avatar_texture();
                     subs_video_count = 0;
                     subs_worker_state = 0;
                     status_message = "Sesion cerrada";
@@ -6856,7 +7398,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             return;
         }
 
-        /* Navegar entre Barra Lateral, Suscribirse, Play, Like, Dislike, Comentarios */
+        /* Navegar entre Barra Lateral, Suscribirse, Play, Like, Dislike (solo horizontal), Comentarios */
         if (btn_nav_left && (pressed & btn_nav_left)) {
             audio_play_nav();
             if (shorts_focus_btn == SHORTS_BTN_SUBSCRIBE) {
@@ -6864,12 +7406,15 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                     sidebar_active = 1;
                     selected_sidebar = 1;
                 } else {
-                    shorts_focus_btn = SHORTS_BTN_SHARE;
+                    shorts_focus_btn = SHORTS_BTN_COMMENTS;
                 }
             } else if (shorts_focus_btn == SHORTS_BTN_PLAY) {
                 shorts_focus_btn = SHORTS_BTN_SUBSCRIBE;
             } else if (shorts_focus_btn > SHORTS_BTN_PLAY) {
                 shorts_focus_btn--;
+                if (shorts_phone_mode && shorts_focus_btn == SHORTS_BTN_DISLIKE) {
+                    shorts_focus_btn = SHORTS_BTN_LIKE;
+                }
             }
             s_phone_ui_dirty = 1;
             return;
@@ -6881,6 +7426,9 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                 shorts_focus_btn = SHORTS_BTN_PLAY;
             } else if (shorts_focus_btn < SHORTS_BTN_COUNT - 1) {
                 shorts_focus_btn++;
+                if (shorts_phone_mode && shorts_focus_btn == SHORTS_BTN_DISLIKE) {
+                    shorts_focus_btn = SHORTS_BTN_COMMENTS;
+                }
             } else {
                 shorts_focus_btn = SHORTS_BTN_SUBSCRIBE;
             }
@@ -6958,12 +7506,6 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                         start_shorts_meta_request(player_video_id);
                     }
                     break;
-                case SHORTS_BTN_SHARE:
-                    shorts_phone_mode = !shorts_phone_mode;
-                    status_message = shorts_phone_mode
-                        ? "Modo Telefono Vertical activado"
-                        : "Vista estandar de Shorts";
-                    break;
                 default:
                     break;
             }
@@ -7025,7 +7567,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                         switch_to_sidebar_view(3);
                         touch_wait_release = 1;
                         shorts_swipe_handled = 1;
-                    } else if (px >= 445 && px <= 540 && py >= 400 && py <= 488) {
+                    } else if (px >= 445 && px <= 540 && py >= 555 && py <= 658) {
                         /* Boton Corazon (Like) */
                         audio_play_select();
                         shorts_focus_btn = SHORTS_BTN_LIKE;
@@ -7033,7 +7575,7 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                         youtube_set_video_rating(player_video_id, player_like_state);
                         s_phone_ui_dirty = 1;
                         shorts_swipe_handled = 1;
-                    } else if (px >= 445 && px <= 540 && py >= 492 && py <= 580) {
+                    } else if (px >= 445 && px <= 540 && py >= 670 && py <= 775) {
                         /* Boton Comentarios */
                         audio_play_select();
                         shorts_focus_btn = SHORTS_BTN_COMMENTS;
@@ -7042,14 +7584,6 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                         if (shorts_show_comments && shorts_comment_count == 0 && shorts_meta_state != 1) {
                             start_shorts_meta_request(player_video_id);
                         }
-                        s_phone_ui_dirty = 1;
-                        shorts_swipe_handled = 1;
-                    } else if (px >= 445 && px <= 540 && py >= 584 && py <= 672) {
-                        /* Boton Guardar / Dislike */
-                        audio_play_select();
-                        shorts_focus_btn = SHORTS_BTN_DISLIKE;
-                        player_like_state = (player_like_state == -1) ? 0 : -1;
-                        youtube_set_video_rating(player_video_id, player_like_state);
                         s_phone_ui_dirty = 1;
                         shorts_swipe_handled = 1;
                     } else if (py >= 760 && py <= 838 && px >= 20 && px <= 380) {
@@ -7137,21 +7671,21 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                     subs_worker_state = 0;
                     status_message = player_is_subscribed ? "Suscrito al canal" : "Suscripcion cancelada";
                     shorts_swipe_handled = 1;
-                } else if (tx >= 624 && tx <= 690 && ty >= 195 && ty <= 260) {
+                } else if (tx >= 624 && tx <= 690 && ty >= 218 && ty <= 284) {
                     /* Boton Like */
                     audio_play_select();
                     shorts_focus_btn = SHORTS_BTN_LIKE;
                     player_like_state = (player_like_state == 1) ? 0 : 1;
                     youtube_set_video_rating(player_video_id, player_like_state);
                     shorts_swipe_handled = 1;
-                } else if (tx >= 624 && tx <= 690 && ty >= 264 && ty <= 329) {
+                } else if (tx >= 624 && tx <= 690 && ty >= 294 && ty <= 360) {
                     /* Boton Dislike */
                     audio_play_select();
                     shorts_focus_btn = SHORTS_BTN_DISLIKE;
                     player_like_state = (player_like_state == -1) ? 0 : -1;
                     youtube_set_video_rating(player_video_id, player_like_state);
                     shorts_swipe_handled = 1;
-                } else if (tx >= 624 && tx <= 690 && ty >= 333 && ty <= 398) {
+                } else if (tx >= 624 && tx <= 690 && ty >= 370 && ty <= 436) {
                     /* Boton Comentarios */
                     audio_play_select();
                     shorts_focus_btn = SHORTS_BTN_COMMENTS;
@@ -7159,16 +7693,6 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                     shorts_comment_scroll = 0;
                     if (shorts_show_comments && shorts_comment_count == 0 && shorts_meta_state != 1) {
                         start_shorts_meta_request(player_video_id);
-                    }
-                    shorts_swipe_handled = 1;
-                } else if (tx >= 624 && tx <= 690 && ty >= 402 && ty <= 466) {
-                    /* Boton Compartir / Pantalla completa */
-                    audio_play_select();
-                    shorts_focus_btn = SHORTS_BTN_SHARE;
-                    if (shorts_index < active_shorts_count()) {
-                        YoutubeVideo cur_v = active_shorts_list()[shorts_index];
-                        if (channel_shorts_active) close_channel_shorts();
-                        open_player_for_video(&cur_v);
                     }
                     shorts_swipe_handled = 1;
                 } else if (tx >= 880 && tx <= 948 && ty >= 245 && ty <= 310) {
@@ -7274,10 +7798,10 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
     } else {
         if (active_view == 5) {
             if (pressed & SCE_CTRL_UP) {
-                selected_setting = selected_setting == 0 ? 4 : selected_setting - 1;
+                selected_setting = selected_setting == 0 ? 5 : selected_setting - 1;
                 audio_play_nav();
             } else if (pressed & SCE_CTRL_DOWN) {
-                selected_setting = (selected_setting + 1) % 5;
+                selected_setting = (selected_setting + 1) % 6;
                 audio_play_nav();
             } else if (pressed & SCE_CTRL_LEFT) {
                 sidebar_active = 1;
@@ -7378,9 +7902,14 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
                 audio_play_select();
                 status_message = i18n_str(STR_STATUS_LANG_UPD);
             } else if (selected_setting == 3) {
+                vt_log_set_file_enabled(!vt_log_is_file_enabled());
+                youtube_save_config();
+                audio_play_select();
+                status_message = vt_log_is_file_enabled() ? i18n_str(STR_STATUS_LOGS_ON) : i18n_str(STR_STATUS_LOGS_OFF);
+            } else if (selected_setting == 4) {
                 audio_play_nav();
                 status_message = i18n_str(STR_STATUS_DARK_ONLY);
-            } else if (selected_setting == 4) {
+            } else if (selected_setting == 5) {
                 account_view = 1;
                 audio_play_select();
                 status_message = i18n_str(STR_SET_ACCOUNT);
@@ -7526,30 +8055,36 @@ void home_update(unsigned int pressed, const SceTouchData *touch, const SceTouch
             } else if (x >= 74 && y >= 82 && y < 516) {
                 sidebar_active = 0;
                 if (active_view == 5) {
-                    if (y >= 112 && y < 160) {
+                    if (y >= 110 && y < 156) {
                         selected_setting = 0;
                         youtube_cycle_quality();
                         youtube_save_config();
                         audio_play_select();
                         status_message = i18n_str(STR_STATUS_QUALITY_UPD);
-                    } else if (y >= 166 && y < 214) {
+                    } else if (y >= 162 && y < 208) {
                         selected_setting = 1;
                         youtube_toggle_autoplay();
                         youtube_save_config();
                         audio_play_select();
                         status_message = youtube_autoplay() ? i18n_str(STR_STATUS_AUTOPLAY_ON) : i18n_str(STR_STATUS_AUTOPLAY_OFF);
-                    } else if (y >= 220 && y < 268) {
+                    } else if (y >= 214 && y < 260) {
                         selected_setting = 2;
                         i18n_cycle_lang();
                         youtube_save_config();
                         audio_play_select();
                         status_message = i18n_str(STR_STATUS_LANG_UPD);
-                    } else if (y >= 274 && y < 322) {
+                    } else if (y >= 266 && y < 312) {
                         selected_setting = 3;
+                        vt_log_set_file_enabled(!vt_log_is_file_enabled());
+                        youtube_save_config();
+                        audio_play_select();
+                        status_message = vt_log_is_file_enabled() ? i18n_str(STR_STATUS_LOGS_ON) : i18n_str(STR_STATUS_LOGS_OFF);
+                    } else if (y >= 318 && y < 364) {
+                        selected_setting = 4;
                         audio_play_nav();
                         status_message = i18n_str(STR_STATUS_DARK_ONLY);
-                    } else if (y >= 328 && y < 376) {
-                        selected_setting = 4;
+                    } else if (y >= 370 && y < 416) {
+                        selected_setting = 5;
                         account_view = 1;
                         touch_wait_release = 1;
                         audio_play_select();
@@ -7718,7 +8253,7 @@ static int draw_wrapped_lines(float x, float y, float line_h, float max_w, float
             memcpy(line + len, q, clen);
             line[len + clen] = '\0';
 
-            float w = font ? (float)vita2d_pgf_text_width(font, scale, line) : ((float)(len + clen) * 8.0f * scale);
+            float w = (ui_font || font) ? pgf_text_width_cached(scale, line) : ((float)(len + clen) * 8.0f * scale);
             if (w > max_w && len > 0) {
                 line[len] = '\0';
                 break;
@@ -7745,7 +8280,7 @@ static int draw_wrapped_lines(float x, float y, float line_h, float max_w, float
             while (len > 4) {
                 if (len + slen < sizeof(line)) {
                     strcpy(line + len, suf);
-                    float w = font ? (float)vita2d_pgf_text_width(font, scale, line) : 0.0f;
+                    float w = (ui_font || font) ? pgf_text_width_cached(scale, line) : 0.0f;
                     if (w <= max_w) break;
                 }
                 len--;
@@ -7792,14 +8327,14 @@ static void draw_channel_popup_card(void)
     } else {
         vita2d_draw_fill_circle(mid_x, av_cy, av_r, RGBA8(55, 105, 195, 255));
         char init[2] = { (char)toupper((unsigned char)ch_name[0]), '\0' };
-        float iw = font ? (float)vita2d_pgf_text_width(font, 1.8f, init) : 24.0f;
+        float iw = (ui_font || font) ? pgf_text_width_cached(1.8f, init) : 24.0f;
         draw_text(mid_x - iw * 0.5f, av_cy + 18.0f, RGBA8(255, 255, 255, 255), 1.8f, init);
     }
 
     /* Nombre del canal centrado */
     char short_nm[36];
     shorten_title(ch_name, short_nm, sizeof(short_nm));
-    float nm_w = font ? (float)vita2d_pgf_text_width(font, 0.88f, short_nm) : 120.0f;
+    float nm_w = (ui_font || font) ? pgf_text_width_cached(0.88f, short_nm) : 120.0f;
     draw_title_with_emojis(mid_x - nm_w * 0.5f, cy + 188.0f, RGBA8(255, 255, 255, 255), 0.88f, short_nm);
 
     /* Etiqueta (@handle) + suscriptores */
@@ -7823,7 +8358,7 @@ static void draw_channel_popup_card(void)
     }
     char short_sub[48];
     shorten_title(sub_line, short_sub, sizeof(short_sub));
-    float sw = font ? (float)vita2d_pgf_text_width(font, 0.54f, short_sub) : 140.0f;
+    float sw = (ui_font || font) ? pgf_text_width_cached(0.54f, short_sub) : 140.0f;
     draw_text(mid_x - sw * 0.5f, cy + 216.0f, RGBA8(165, 168, 178, 255), 0.54f, short_sub);
 
     /* Boton 0: Suscribirse / Suscrito */
@@ -8392,7 +8927,7 @@ static void draw_player_subtitles(int show_osd)
                 }
                 probe[plen] = '\0';
 
-                float tw = (float)vita2d_pgf_text_width(font, scale, probe);
+                float tw = ui_text_width_raw(scale, probe);
                 if (tw > max_w && clen > 0) {
                     p = wstart;
                     break;
@@ -8409,7 +8944,7 @@ static void draw_player_subtitles(int show_osd)
             if (clen > 0) {
                 snprintf(s_sub_layout_lines[s_sub_layout_count],
                          sizeof(s_sub_layout_lines[s_sub_layout_count]), "%s", cur);
-                float lw = (float)vita2d_pgf_text_width(font, scale, s_sub_layout_lines[s_sub_layout_count]);
+                float lw = ui_text_width_raw(scale, s_sub_layout_lines[s_sub_layout_count]);
                 s_sub_layout_line_ws[s_sub_layout_count] = lw;
                 if (lw > s_sub_layout_max_w) s_sub_layout_max_w = lw;
                 s_sub_layout_count++;
@@ -9338,9 +9873,19 @@ static char ptex_ascii_char(const unsigned char **pp)
         if (c2 == 0x91) return 'N';
         return ' ';
     }
-    while (**pp && (**pp & 0xC0) == 0x80) (*pp)++;
-    if (**pp) (*pp)++;
-    return ' ';
+    if (*p == 0xC2 && p[1]) {
+        unsigned char c2 = p[1];
+        *pp += 2;
+        if (c2 == 0xA1) return '!';
+        if (c2 == 0xBF) return '?';
+        return ' ';
+    }
+    /* Saltar secuencias UTF-8 multibyte (emojis, simbolos) sin generar guiones bajos ni espacios extra */
+    if ((*p & 0xE0) == 0xC0 && p[1]) *pp += 2;
+    else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) *pp += 3;
+    else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) *pp += 4;
+    else (*pp)++;
+    return 0;
 }
 
 static void ptex_text(uint32_t *buf, int stride, int x, int y, int scale, uint32_t col, const char *str)
@@ -9351,6 +9896,7 @@ static void ptex_text(uint32_t *buf, int stride, int x, int y, int scale, uint32
     uint32_t shadow = RGBA8(0, 0, 0, 170);
     while (*p) {
         char ch = ptex_ascii_char(&p);
+        if (ch == 0) continue;
         if (ch < 32 || ch > 126) ch = ' ';
         const unsigned char *glyph = s_font5x7[(int)ch - 32];
         for (int gx = 0; gx < 5; gx++) {
@@ -9476,51 +10022,43 @@ static void rebuild_phone_ui_texture(const YoutubeVideo *v)
         ptex_rect(buf, stride, 0, y, PHONE_TEX_W, 1, RGBA8(8, 8, 10, a));
     }
 
-    /* 4. Columna derecha de iconos estilo Smartphone (Corazon, Comentarios, Guardar, Compartir, Remix, Avatar) */
+    /* 4. Columna derecha de iconos estilo Smartphone (Corazon, Comentarios, Avatar) */
     int rx = 246;
 
-    /* 4.1 Corazon / Like (y=222) */
+    /* 4.1 Corazon / Like (y=304) */
     uint32_t lk_col = (player_like_state == 1) ? RGBA8(255, 40, 65, 255) : RGBA8(255, 255, 255, 255);
     if (shorts_focus_btn == SHORTS_BTN_LIKE) {
-        ptex_ring(buf, stride, rx, 222, 13, 11, RGBA8(255, 255, 255, 220));
+        ptex_ring(buf, stride, rx, 304, 13, 11, RGBA8(255, 255, 255, 220));
     }
     ptex_blit_ui_icon(buf, stride, (player_like_state == 1) ? UI_ICON_CORAZON : UI_ICON_CORAZON_LINEAS,
-                      rx, 222, 15, lk_col);
-    unsigned long like_cnt = (v && v->views > 0 ? (v->views / 12 + 120) : 27000) + (player_like_state == 1 ? 1 : 0);
-    char lk_str[20];
-    format_views(like_cnt, lk_str, sizeof(lk_str));
-    ptex_text(buf, stride, rx - (int)strlen(lk_str) * 3, 234, 1, RGBA8(255, 255, 255, 255), lk_str);
+                      rx, 304, 15, lk_col);
+    char lk_str[24];
+    if (player_channel_brief.like_count_text[0] != '\0') {
+        snprintf(lk_str, sizeof(lk_str), "%s", player_channel_brief.like_count_text);
+    } else {
+        unsigned long like_cnt = (v && v->views > 0 ? (v->views / 12 + 120) : 0) + (player_like_state == 1 ? 1 : 0);
+        if (like_cnt > 0) format_views(like_cnt, lk_str, sizeof(lk_str));
+        else snprintf(lk_str, sizeof(lk_str), "Like");
+    }
+    ptex_text(buf, stride, rx - (int)strlen(lk_str) * 3, 316, 1, RGBA8(255, 255, 255, 255), lk_str);
 
-    /* 4.2 Comentarios (y=266) */
+    /* 4.2 Comentarios (y=362) */
     if (shorts_focus_btn == SHORTS_BTN_COMMENTS) {
-        ptex_ring(buf, stride, rx, 266, 13, 11, RGBA8(255, 255, 255, 220));
+        ptex_ring(buf, stride, rx, 362, 13, 11, RGBA8(255, 255, 255, 220));
     }
     ptex_blit_ui_icon(buf, stride, shorts_show_comments ? UI_ICON_COMENTARIO : UI_ICON_COMENTARIO_LINEAS,
-                      rx, 266, 15, RGBA8(255, 255, 255, 255));
-    char cm_str[16];
-    snprintf(cm_str, sizeof(cm_str), "%u", shorts_comment_count > 0 ? (shorts_comment_count * 23) : 138);
-    ptex_text(buf, stride, rx - (int)strlen(cm_str) * 3, 278, 1, RGBA8(255, 255, 255, 255), cm_str);
-
-    /* 4.3 Guardar / Bookmark (y=310) */
-    if (shorts_focus_btn == SHORTS_BTN_DISLIKE) {
-        ptex_ring(buf, stride, rx, 310, 13, 11, RGBA8(255, 255, 255, 220));
+                      rx, 362, 15, RGBA8(255, 255, 255, 255));
+    char cm_str[24];
+    if (player_channel_brief.comment_count_text[0] != '\0') {
+        snprintf(cm_str, sizeof(cm_str), "%s", player_channel_brief.comment_count_text);
+    } else if (shorts_comment_count > 0) {
+        snprintf(cm_str, sizeof(cm_str), "%u", shorts_comment_count);
+    } else {
+        snprintf(cm_str, sizeof(cm_str), "%s", (shorts_meta_state == 1) ? "..." : "0");
     }
-    ptex_blit_ui_icon(buf, stride, (shorts_focus_btn == SHORTS_BTN_DISLIKE) ? UI_ICON_GUARDAR : UI_ICON_GUARDAR_LINEAS,
-                      rx, 310, 14, RGBA8(255, 255, 255, 255));
-    ptex_text(buf, stride, rx - 21, 322, 1, RGBA8(255, 255, 255, 255), "Guardar");
+    ptex_text(buf, stride, rx - (int)strlen(cm_str) * 3, 374, 1, RGBA8(255, 255, 255, 255), cm_str);
 
-    /* 4.4 Compartir (y=354) */
-    if (shorts_focus_btn == SHORTS_BTN_SHARE) {
-        ptex_ring(buf, stride, rx, 354, 13, 11, RGBA8(255, 255, 255, 220));
-    }
-    ptex_blit_ui_icon(buf, stride, UI_ICON_COMPARTIR_LINEAS, rx, 354, 15, RGBA8(255, 255, 255, 255));
-    ptex_text(buf, stride, rx - 26, 366, 1, RGBA8(255, 255, 255, 255), "Compartir");
-
-    /* 4.5 Remix (y=396) */
-    ptex_ring(buf, stride, rx, 396, 7, 5, RGBA8(255, 255, 255, 255));
-    ptex_text(buf, stride, rx - 15, 408, 1, RGBA8(255, 255, 255, 255), "Remix");
-
-    /* 4.6 Insignia cuadrada del canal abajo a la derecha (x=235, y=424, 22x22) */
+    /* 4.3 Insignia cuadrada del canal abajo a la derecha (x=235, y=420, 22x22) */
     const char *raw_ch = (player_video_author[0]) ? player_video_author : (v && v->channel[0] ? v->channel : "YouTube");
     char ch_init[2] = { (char)toupper((unsigned char)(raw_ch[0] == '@' && raw_ch[1] ? raw_ch[1] : raw_ch[0])), '\0' };
     ptex_rounded_rect(buf, stride, rx - 11, 422, 22, 22, 4, RGBA8(245, 245, 245, 255));
@@ -9590,7 +10128,9 @@ static void rebuild_phone_ui_texture(const YoutubeVideo *v)
     ptex_text(buf, stride, sub_x + (player_is_subscribed ? 13 : 4), 405, 1, sub_fg,
               player_is_subscribed ? "Suscrito" : "Suscribirse");
 
-    const char *full_title = (v && v->title[0]) ? v->title : "YouTube Short";
+    const char *full_title = (v && v->title[0] && strcmp(v->title, "YouTube Short") != 0)
+        ? v->title
+        : (player_video_title[0] ? player_video_title : "YouTube Short");
     char t_l1[36] = {0};
     char t_l2[36] = {0};
     size_t tlen = strlen(full_title);
@@ -9611,22 +10151,39 @@ static void rebuild_phone_ui_texture(const YoutubeVideo *v)
         ptex_text(buf, stride, 12, 437, 1, RGBA8(255, 255, 255, 255), t_l2);
     }
 
-    /* 6. Barra de navegacion inferior del telefono (Home, Shorts, +, Perfil) */
+    /* 6. Barra de navegacion inferior del telefono (Home, Shorts, +, Perfil — sin barra blanca central) */
     ptex_rect(buf, stride, 0, 452, PHONE_TEX_W, 28, RGBA8(10, 10, 12, 252));
-    /* Icono Home (x=38, y=464) */
-    ptex_blit_ui_icon(buf, stride, UI_ICON_CASA_LINEAS, 38, 464, 13, RGBA8(200, 200, 205, 255));
-    /* Icono Shorts activo (x=102, y=464) */
-    ptex_blit_ui_icon(buf, stride, UI_ICON_SHORTS, 102, 464, 14, RGBA8(255, 255, 255, 255));
-    /* Icono (+) Crear (x=168, y=464) */
-    ptex_ring(buf, stride, 168, 463, 7, 5, RGBA8(235, 235, 240, 255));
-    ptex_rect(buf, stride, 165, 463, 7, 1, RGBA8(235, 235, 240, 255));
-    ptex_rect(buf, stride, 168, 460, 1, 7, RGBA8(235, 235, 240, 255));
-    /* Icono Perfil (x=234, y=464) */
-    ptex_circle(buf, stride, 234, 463, 7, RGBA8(220, 85, 20, 255));
-    ptex_text(buf, stride, 231, 460, 1, RGBA8(255, 255, 255, 255),
-              youtube_is_logged_in() ? "U" : "A");
-    /* Barra gestual inferior del telefono */
-    ptex_rounded_rect(buf, stride, 92, 476, 88, 2, 1, RGBA8(170, 170, 175, 220));
+    /* Icono Home (x=38, y=466) */
+    ptex_blit_ui_icon(buf, stride, UI_ICON_CASA_LINEAS, 38, 466, 13, RGBA8(200, 200, 205, 255));
+    /* Icono Shorts activo (x=102, y=466) */
+    ptex_blit_ui_icon(buf, stride, UI_ICON_SHORTS, 102, 466, 14, RGBA8(255, 255, 255, 255));
+    /* Icono (+) Crear (x=168, y=466) */
+    ptex_ring(buf, stride, 168, 466, 7, 5, RGBA8(235, 235, 240, 255));
+    ptex_rect(buf, stride, 165, 466, 7, 1, RGBA8(235, 235, 240, 255));
+    ptex_rect(buf, stride, 168, 463, 1, 7, RGBA8(235, 235, 240, 255));
+    /* Icono Perfil (x=234, y=466): foto real de la cuenta si esta cargada */
+    if (user_avatar_tex) {
+        int uw = (int)vita2d_texture_get_width(user_avatar_tex);
+        int uh = (int)vita2d_texture_get_height(user_avatar_tex);
+        int ustride = (int)(vita2d_texture_get_stride(user_avatar_tex) / 4);
+        const uint32_t *ubuf = (const uint32_t *)vita2d_texture_get_datap(user_avatar_tex);
+        if (ubuf && uw > 0 && uh > 0) {
+            for (int dy = -7; dy <= 7; dy++) {
+                for (int dx = -7; dx <= 7; dx++) {
+                    if (dx * dx + dy * dy <= 49) {
+                        int sx = ((dx + 7) * uw) / 15;
+                        int sy = ((dy + 7) * uh) / 15;
+                        ptex_put(buf, stride, 234 + dx, 466 + dy, ubuf[sy * ustride + sx] | 0xFF000000u);
+                    }
+                }
+            }
+        }
+    } else {
+        ptex_circle(buf, stride, 234, 466, 7, RGBA8(220, 85, 20, 255));
+        char u_init[2] = { user_account_name[0] ? (char)toupper((unsigned char)user_account_name[0])
+                                                : (youtube_is_logged_in() ? 'U' : 'A'), '\0' };
+        ptex_text(buf, stride, 231, 463, 1, RGBA8(255, 255, 255, 255), u_init);
+    }
 
     /* 7. Hoja de comentarios superpuesta si esta abierta */
     if (shorts_show_comments) {
@@ -9745,9 +10302,7 @@ static void draw_shorts_view(void)
     }
 
     /* 1. Barra lateral a la izquierda para poder cambiar de seccion en cualquier momento */
-    vita2d_draw_fill_circle(28.0f, 26.0f, 13.0f, RGBA8(220, 85, 20, 255));
-    draw_text(23.0f, 32.0f, RGBA8(255, 255, 255, 255), 0.65f,
-              youtube_is_logged_in() && youtube_username()[0] ? "U" : "A");
+    draw_user_avatar_circle(28.0f, 26.0f, 13.0f, RGBA8(15, 15, 15, 255));
 
     for (unsigned int i = 0; i < SIDEBAR_ITEMS; ++i) {
         float y = (i == 5) ? 485.0f : (85.0f + (float)i * 62.0f);
@@ -9918,7 +10473,9 @@ static void draw_shorts_view(void)
               player_is_subscribed ? "Suscrito" : "Suscribirse");
 
     /* Titulo del Short en 2 lineas blancas en negrita */
-    const char *full_title = v->title[0] ? v->title : "YouTube Short";
+    const char *full_title = (v->title[0] && strcmp(v->title, "YouTube Short") != 0)
+        ? v->title
+        : (player_video_title[0] ? player_video_title : "YouTube Short");
     char line1[38] = {0};
     char line2[38] = {0};
     size_t tlen = strlen(full_title);
@@ -9949,12 +10506,12 @@ static void draw_shorts_view(void)
     shorten_title(tag_line, short_tag, sizeof(short_tag));
     draw_text(info_x + 22.0f, pill_y + 19.0f, RGBA8(225, 225, 225, 255), 0.48f, short_tag);
 
-    /* 5. Columna Vertical Derecha de Acciones (Like, Dislike, Comentarios, Compartir, Avatar) */
+    /* 5. Columna Vertical Derecha de Acciones (Like, Dislike, Comentarios, Avatar) */
     const float act_cx = 656.0f;
     const float act_r  = 21.0f;
 
     /* 5.1 Boton Like */
-    float lk_cy = 220.0f;
+    float lk_cy = 248.0f;
     int lk_foc = (!sidebar_active && !shorts_show_comments && shorts_focus_btn == SHORTS_BTN_LIKE);
     draw_aa_fill_circle(act_cx, lk_cy, act_r,
                         lk_foc ? RGBA8(255, 255, 255, 255) : RGBA8(38, 38, 38, 235));
@@ -9963,14 +10520,19 @@ static void draw_shorts_view(void)
         : (lk_foc ? RGBA8(15, 15, 15, 255) : RGBA8(245, 245, 245, 255));
     draw_ui_icon((player_like_state == 1) ? UI_ICON_CORAZON : UI_ICON_CORAZON_LINEAS,
                  act_cx, lk_cy, 20.0f, lk_col);
-    unsigned long like_cnt = (v->views > 0 ? (v->views / 12 + 120) : 37000) + (player_like_state == 1 ? 1 : 0);
     char like_str[24];
-    format_views(like_cnt, like_str, sizeof(like_str));
-    float lw = font ? pgf_text_width_cached(0.48f, like_str) : 28.0f;
+    if (player_channel_brief.like_count_text[0] != '\0') {
+        snprintf(like_str, sizeof(like_str), "%s", player_channel_brief.like_count_text);
+    } else {
+        unsigned long like_cnt = (v->views > 0 ? (v->views / 12 + 120) : 0) + (player_like_state == 1 ? 1 : 0);
+        if (like_cnt > 0) format_views(like_cnt, like_str, sizeof(like_str));
+        else snprintf(like_str, sizeof(like_str), "Me gusta");
+    }
+    float lw = (ui_font || font) ? pgf_text_width_cached(0.48f, like_str) : 28.0f;
     draw_text(act_cx - lw * 0.5f, lk_cy + 35.0f, RGBA8(235, 235, 235, 255), 0.48f, like_str);
 
     /* 5.2 Boton Dislike */
-    float dk_cy = 290.0f;
+    float dk_cy = 324.0f;
     int dk_foc = (!sidebar_active && !shorts_show_comments && shorts_focus_btn == SHORTS_BTN_DISLIKE);
     draw_aa_fill_circle(act_cx, dk_cy, act_r,
                         dk_foc ? RGBA8(255, 255, 255, 255) : RGBA8(38, 38, 38, 235));
@@ -9979,10 +10541,11 @@ static void draw_shorts_view(void)
         : (dk_foc ? RGBA8(15, 15, 15, 255) : RGBA8(245, 245, 245, 255));
     draw_ui_icon((player_like_state == -1) ? UI_ICON_NO_ME_GUSTA : UI_ICON_NO_ME_GUSTA_LINEAS,
                  act_cx, dk_cy, 20.0f, dk_col);
-    draw_text(act_cx - 26.0f, dk_cy + 35.0f, RGBA8(225, 225, 225, 255), 0.44f, "No me gusta");
+    float dkw = (ui_font || font) ? pgf_text_width_cached(0.44f, "No me gusta") : 52.0f;
+    draw_text(act_cx - dkw * 0.5f, dk_cy + 35.0f, RGBA8(225, 225, 225, 255), 0.44f, "No me gusta");
 
     /* 5.3 Boton Comentarios */
-    float cm_cy = 360.0f;
+    float cm_cy = 400.0f;
     int cm_foc = (!sidebar_active && !shorts_show_comments && shorts_focus_btn == SHORTS_BTN_COMMENTS);
     draw_aa_fill_circle(act_cx, cm_cy, act_r,
                         cm_foc ? RGBA8(255, 255, 255, 255) : RGBA8(38, 38, 38, 235));
@@ -9990,33 +10553,29 @@ static void draw_shorts_view(void)
     draw_ui_icon((shorts_show_comments || cm_foc) ? UI_ICON_COMENTARIO : UI_ICON_COMENTARIO_LINEAS,
                  act_cx, cm_cy, 20.0f, cm_col);
     char cm_cnt_str[24];
-    snprintf(cm_cnt_str, sizeof(cm_cnt_str), "%u",
-             shorts_comment_count > 0 ? (shorts_comment_count * 142) : 1704);
-    float cw = font ? pgf_text_width_cached(0.48f, cm_cnt_str) : 28.0f;
-    draw_text(act_cx - cw * 0.5f, cm_cy + 35.0f, RGBA8(235, 235, 235, 255), 0.48f, cm_cnt_str);
+    if (player_channel_brief.comment_count_text[0] != '\0') {
+        snprintf(cm_cnt_str, sizeof(cm_cnt_str), "%s", player_channel_brief.comment_count_text);
+    } else if (shorts_comment_count > 0) {
+        snprintf(cm_cnt_str, sizeof(cm_cnt_str), "%u", shorts_comment_count);
+    } else {
+        snprintf(cm_cnt_str, sizeof(cm_cnt_str), "%s", (shorts_meta_state == 1) ? "..." : "Comentarios");
+    }
+    float cw = (ui_font || font) ? pgf_text_width_cached(0.46f, cm_cnt_str) : 28.0f;
+    draw_text(act_cx - cw * 0.5f, cm_cy + 35.0f, RGBA8(235, 235, 235, 255), 0.46f, cm_cnt_str);
 
-    /* 5.4 Boton Compartir / Pantalla Completa */
-    float sh_cy = 430.0f;
-    int sh_foc = (!sidebar_active && !shorts_show_comments && shorts_focus_btn == SHORTS_BTN_SHARE);
-    draw_aa_fill_circle(act_cx, sh_cy, act_r,
-                        sh_foc ? RGBA8(255, 255, 255, 255) : RGBA8(38, 38, 38, 235));
-    unsigned int sh_col = sh_foc ? RGBA8(15, 15, 15, 255) : RGBA8(245, 245, 245, 255);
-    draw_ui_icon(UI_ICON_COMPARTIR_LINEAS, act_cx, sh_cy, 20.0f, sh_col);
-    draw_text(act_cx - 24.0f, sh_cy + 35.0f, RGBA8(225, 225, 225, 255), 0.46f, "Compartir");
-
-    /* 5.5 Insignia cuadrada del canal abajo de la columna */
+    /* 5.4 Insignia cuadrada del canal abajo de la columna */
     if (player_author_avatar_tex) {
         float tw = (float)vita2d_texture_get_width(player_author_avatar_tex);
         float th = (float)vita2d_texture_get_height(player_author_avatar_tex);
         if (tw > 0.0f && th > 0.0f) {
-            vita2d_draw_texture_scale(player_author_avatar_tex, act_cx - 17.0f, 478.0f, 34.0f / tw, 34.0f / th);
-            draw_rounded_corner_mask(act_cx - 17.0f, 478.0f, 34.0f, 34.0f, 8.0f, RGBA8(15, 15, 15, 255));
+            vita2d_draw_texture_scale(player_author_avatar_tex, act_cx - 17.0f, 470.0f, 34.0f / tw, 34.0f / th);
+            draw_rounded_corner_mask(act_cx - 17.0f, 470.0f, 34.0f, 34.0f, 8.0f, RGBA8(15, 15, 15, 255));
         }
     } else {
-        draw_rounded_rectangle(act_cx - 17.0f, 478.0f, 34.0f, 34.0f, 8.0f, RGBA8(45, 95, 175, 255));
-        draw_text(act_cx - 5.0f, 501.0f, RGBA8(255, 255, 255, 255), 0.64f, ch_init);
+        draw_rounded_rectangle(act_cx - 17.0f, 470.0f, 34.0f, 34.0f, 8.0f, RGBA8(45, 95, 175, 255));
+        draw_text(act_cx - 5.0f, 493.0f, RGBA8(255, 255, 255, 255), 0.64f, ch_init);
     }
-    draw_rounded_outline(act_cx - 17.0f, 478.0f, 34.0f, 34.0f, 8.0f, 1.5f, RGBA8(220, 220, 220, 200));
+    draw_rounded_outline(act_cx - 17.0f, 470.0f, 34.0f, 34.0f, 8.0f, 1.5f, RGBA8(220, 220, 220, 200));
 
     /* 6. Boton Circular Derecho con Flecha Abajo (↓ Siguiente Short) o Panel de Comentarios */
     if (shorts_show_comments) {
@@ -10105,7 +10664,7 @@ void home_draw(void)
         float icon_h = 48.0f;
         float gap = 16.0f;
         float text_scale = 1.35f;
-        float text_w = font ? (float)vita2d_pgf_text_width(font, text_scale, "VitaTube") : 160.0f;
+        float text_w = (ui_font || font) ? pgf_text_width_cached(text_scale, "VitaTube") : 160.0f;
         float total_w = icon_w + gap + text_w;
 
         float start_x = (960.0f - total_w) * 0.5f;
@@ -10119,7 +10678,7 @@ void home_draw(void)
 
         /* Texto animado de carga centrado abajo en el idioma activo */
         float load_scale = 0.75f;
-        float load_w = font ? (float)vita2d_pgf_text_width(font, load_scale, load_full) : 90.0f;
+        float load_w = (ui_font || font) ? pgf_text_width_cached(load_scale, load_full) : 90.0f;
         float load_x = (960.0f - load_w) * 0.5f;
         draw_text(load_x, icon_y + icon_h + 55.0f, RGBA8(185, 188, 198, 255),
                   load_scale, load_cur);
@@ -10160,10 +10719,8 @@ void home_draw(void)
         return;
     }
 
-    /* 1. Header estilo YouTube TV: Avatar + Pildora Buscar + Logo YouTube */
-    vita2d_draw_fill_circle(28.0f, 26.0f, 13.0f, RGBA8(220, 85, 20, 255));
-    draw_text(23.0f, 32.0f, RGBA8(255, 255, 255, 255), 0.65f,
-              youtube_is_logged_in() && youtube_username()[0] ? "U" : "A");
+    /* 1. Header estilo YouTube TV: Avatar de cuenta + Pildora Buscar + Logo YouTube */
+    draw_user_avatar_circle(28.0f, 26.0f, 13.0f, RGBA8(15, 15, 15, 255));
 
     unsigned int pill_bg = keyboard_active ? RGBA8(245, 245, 245, 255) : RGBA8(38, 38, 38, 255);
     unsigned int pill_fg = keyboard_active ? RGBA8(15, 15, 15, 255) : RGBA8(210, 210, 210, 255);
@@ -10201,17 +10758,19 @@ void home_draw(void)
         char lang_val[48];
         i18n_format_setting_value(lang_val, sizeof(lang_val));
 
-        const char *set_labels[5] = {
+        const char *set_labels[6] = {
             i18n_str(STR_SET_QUALITY),
             i18n_str(STR_SET_AUTOPLAY),
             i18n_str(STR_SET_LANGUAGE),
+            i18n_str(STR_SET_SAVE_LOGS),
             i18n_str(STR_SET_THEME),
             i18n_str(STR_SET_ACCOUNT)
         };
-        const char *set_values[5] = {
+        const char *set_values[6] = {
             youtube_quality_label(),
             youtube_autoplay() ? i18n_str(STR_YES) : i18n_str(STR_NO),
             lang_val,
+            vt_log_is_file_enabled() ? i18n_str(STR_YES) : i18n_str(STR_NO),
             i18n_str(STR_SET_THEME_DARK),
             youtube_is_logged_in() ? i18n_str(STR_SET_ACCOUNT_CONNECTED) : i18n_str(STR_SET_ACCOUNT_SIGNIN)
         };
@@ -10219,22 +10778,22 @@ void home_draw(void)
         draw_text(76.0f, 74.0f, RGBA8(255, 255, 255, 255), 0.85f,
                   i18n_str(STR_SET_TITLE));
 
-        for (unsigned int si = 0; si < 5; si++) {
-            float ry = 112.0f + (float)si * 54.0f;
+        for (unsigned int si = 0; si < 6; si++) {
+            float ry = 110.0f + (float)si * 52.0f;
             int is_sel = (selected_setting == si);
-            draw_rounded_rectangle(76.0f, ry, 600.0f, 46.0f, 8.0f,
+            draw_rounded_rectangle(76.0f, ry, 600.0f, 44.0f, 8.0f,
                                    is_sel ? RGBA8(45, 45, 45, 255) : RGBA8(28, 28, 28, 255));
             if (is_sel) {
-                draw_rounded_outline(74.0f, ry - 2.0f, 604.0f, 50.0f, 10.0f, 2.0f, RGBA8(255, 255, 255, 255));
+                draw_rounded_outline(74.0f, ry - 2.0f, 604.0f, 48.0f, 10.0f, 2.0f, RGBA8(255, 255, 255, 255));
             }
-            draw_text(96.0f, ry + 30.0f, RGBA8(255, 255, 255, 255), 0.74f, set_labels[si]);
-            float vw = font ? (float)vita2d_pgf_text_width(font, 0.72f, set_values[si]) : 80.0f;
-            draw_text(656.0f - vw, ry + 30.0f,
+            draw_text(96.0f, ry + 29.0f, RGBA8(255, 255, 255, 255), 0.74f, set_labels[si]);
+            float vw = (ui_font || font) ? pgf_text_width_cached(0.72f, set_values[si]) : 80.0f;
+            draw_text(656.0f - vw, ry + 29.0f,
                       is_sel ? RGBA8(255, 255, 255, 255) : RGBA8(185, 190, 200, 255),
                       0.72f, set_values[si]);
         }
 
-        draw_text(76.0f, 400.0f, RGBA8(140, 140, 140, 255), 0.62f,
+        draw_text(76.0f, 442.0f, RGBA8(140, 140, 140, 255), 0.62f,
                   i18n_str(STR_SET_SAVED_AUTO));
     } else {
         const char *view_title = active_view == 1 ? i18n_str(STR_NAV_SHORTS)
@@ -10408,6 +10967,11 @@ void home_shutdown(void)
         sceKernelDeleteThread(player_thread);
         player_thread = -1;
     }
+    if (user_avatar_thread >= 0) {
+        sceKernelWaitThreadEnd(user_avatar_thread, NULL, NULL);
+        sceKernelDeleteThread(user_avatar_thread);
+        user_avatar_thread = -1;
+    }
     stop_channel_worker();
     stage_free_decoded(&startup_decoded_stage);
     stage_free_decoded(&search_decoded_stage);
@@ -10415,6 +10979,7 @@ void home_shutdown(void)
     stage_free_decoded(&history_decoded_stage);
     stage_free_decoded(&channel_decoded_stage);
     stage_free_decoded(&shorts_avatar_decoded_stage);
+    stage_free_decoded(&user_avatar_decoded_stage);
     free_channel_textures();
     clear_thumbnails(online_thumbnails);
     clear_thumbnails(home_shorts_thumbnails);
@@ -10422,12 +10987,20 @@ void home_shutdown(void)
     clear_thumbnails(subs_thumbnails);
     clear_thumbnails(history_thumbnails);
     free_author_avatar_texture();
+    free_user_avatar_texture();
     if (s_phone_ui_tex) {
         vita2d_free_texture(s_phone_ui_tex);
         s_phone_ui_tex = NULL;
     }
     free_gxm_helper_textures();
     free_button_icons();
+    for (int i = 0; i < UI_FONT_BUCKET_COUNT; i++) {
+        if (ui_fonts[i]) {
+            vita2d_free_font(ui_fonts[i]);
+            ui_fonts[i] = NULL;
+        }
+    }
+    ui_font = 0;
     if (font) {
         vita2d_free_pgf(font);
         font = NULL;
