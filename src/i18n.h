@@ -45,6 +45,7 @@ typedef enum {
     STR_SET_QUALITY,
     STR_SET_AUTOPLAY,
     STR_SET_LANGUAGE,
+    STR_SET_SAVE_LOGS,
     STR_SET_THEME,
     STR_SET_THEME_DARK,
     STR_SET_ACCOUNT,
@@ -58,6 +59,8 @@ typedef enum {
     STR_STATUS_AUTOPLAY_ON,
     STR_STATUS_AUTOPLAY_OFF,
     STR_STATUS_LANG_UPD,
+    STR_STATUS_LOGS_ON,
+    STR_STATUS_LOGS_OFF,
     STR_STATUS_DARK_ONLY,
 
     /* Estados vacios y mensajes generales */

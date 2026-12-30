@@ -10,11 +10,11 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 # Reserva espacio en el segmento 0 para los metadatos de SCE inyectados por vita-elf-create,
 # aisla pthreads de libmpv/FFmpeg fuera de Core 0 y eleva prioridad de salida de audio ao_vita
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroom=0x8000 -Wl,--wrap=pthread_create -Wl,--wrap=sceAudioOutOutput")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroom=0x8000 -Wl,--wrap=pthread_create -Wl,--wrap=sceAudioOutOutput -Wl,--wrap=debugNetPrintf")
 
 set(VITA_APP_NAME "VitaTube")
 set(VITA_TITLEID "VTTB00001")
-set(VITA_VERSION "02.50")
+set(VITA_VERSION "02.51")
 
 add_executable(${PROJECT_NAME}
     src/main.c
@@ -26,6 +26,7 @@ add_executable(${PROJECT_NAME}
     src/innertube/innertube.c
     src/vps/vps.c
     src/ui/home.c
+    src/ui/font_data.c
     src/network/http.c
     src/network/cJSON.c
     src/network/stream_api.c

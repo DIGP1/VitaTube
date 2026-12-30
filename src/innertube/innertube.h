@@ -127,8 +127,24 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
                                        unsigned int capacity,
                                        unsigned int *out_count);
 
-/* Devuelve la informacion breve del canal del ultimo /next (ID, nombre, @handle, suscriptores, avatar). */
+/* Devuelve la informacion breve del canal del ultimo /next (ID, nombre, @handle, suscriptores, avatar, contadores reales). */
 void innertube_get_last_video_channel(YoutubeChannelBrief *out);
+
+/* Devuelve los detalles (titulo, autor, duracion, vistas) capturados del ultimo /player directo */
+int innertube_get_last_player_details(const char *video_id,
+                                      char *out_title, size_t title_sz,
+                                      char *out_author, size_t author_sz,
+                                      unsigned int *out_duration,
+                                      unsigned long *out_views);
+
+/* Obtiene nombre y URL de foto de perfil de la cuenta Google/YouTube autenticada */
+InnerTubeStatus innertube_get_account_profile(AuthSession *session,
+                                              const char *hl,
+                                              const char *gl,
+                                              char *out_name,
+                                              size_t name_sz,
+                                              char *out_avatar_url,
+                                              size_t avatar_sz);
 
 /*
  * Carga la pagina completa de un canal de YouTube desde InnerTube:

@@ -41,6 +41,12 @@ static char s_cached_stream_vid[32] = {0};
 static char s_cached_stream_hls_url[4096] = {0};
 static SceUInt64 s_cached_stream_time_us = 0;
 
+static char s_last_player_vid[32] = {0};
+static char s_last_player_title[128] = {0};
+static char s_last_player_author[96] = {0};
+static unsigned int s_last_player_duration = 0;
+static unsigned long s_last_player_views = 0;
+
 static void it_ensure_mutex(void)
 {
     if (s_it_pool_mtx < 0) {
@@ -2978,6 +2984,11 @@ static void normalize_yt3_jpeg_url(const char *raw_url, char *out, size_t out_sz
         rw[2] = 'j';
         rw = strstr(rw + 3, "-rw");
     }
+    /* Asegurar formato JPEG (-rj) en URLs de Google Photos/YouTube con parametro =s... */
+    if ((strstr(tmp, "yt3.ggpht.com") != NULL || strstr(tmp, "googleusercontent.com") != NULL) &&
+        strstr(tmp, "=s") != NULL && strstr(tmp, "-rj") == NULL && strlen(tmp) + 4 < sizeof(tmp)) {
+        strcat(tmp, "-rj");
+    }
     /* Subir avatar pequeno (=s48- / =s68- / =s88-) a =s176- para el popup y cabecera de canal */
     if (upgrade_avatar_176) {
         const char *small_tags[] = { "=s48-", "=s68-", "=s88-" };
@@ -3157,6 +3168,71 @@ static void walk_next_metadata(json_t *node, int depth,
             }
         }
 
+        /* 1b. Extraer contador real de comentarios (commentsEntryPointHeaderRenderer / engagementPanelTitleHeaderRenderer) */
+        if (s_last_video_channel.comment_count_text[0] == '\0') {
+            json_t *cephr = json_object_get(node, "commentsEntryPointHeaderRenderer");
+            if (json_is_object(cephr)) {
+                const char *cc = extract_text_obj(json_object_get(cephr, "commentCount"));
+                if (cc && cc[0]) {
+                    snprintf(s_last_video_channel.comment_count_text,
+                             sizeof(s_last_video_channel.comment_count_text), "%s", cc);
+                }
+            }
+        }
+        if (s_last_video_channel.comment_count_text[0] == '\0') {
+            json_t *epsl_c = json_object_get(node, "engagementPanelSectionListRenderer");
+            if (json_is_object(epsl_c)) {
+                const char *pan_id = json_string_value(json_object_get(epsl_c, "panelIdentifier"));
+                const char *tgt_id = json_string_value(json_object_get(epsl_c, "targetId"));
+                if ((pan_id && strstr(pan_id, "comment")) || (tgt_id && strstr(tgt_id, "comment"))) {
+                    json_t *hdr = json_object_get(epsl_c, "header");
+                    json_t *thr = json_is_object(hdr)
+                        ? json_object_get(hdr, "engagementPanelTitleHeaderRenderer") : NULL;
+                    if (json_is_object(thr)) {
+                        const char *ci = extract_text_obj(json_object_get(thr, "contextualInfo"));
+                        if (ci && ci[0]) {
+                            snprintf(s_last_video_channel.comment_count_text,
+                                     sizeof(s_last_video_channel.comment_count_text), "%s", ci);
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 1c. Extraer contador real de likes (likeButtonViewModel / segmentedLikeDislikeButtonRenderer) */
+        if (s_last_video_channel.like_count_text[0] == '\0') {
+            json_t *lbvm = json_object_get(node, "likeButtonViewModel");
+            if (json_is_object(lbvm)) {
+                json_t *inner = json_object_get(lbvm, "likeButtonViewModel");
+                if (json_is_object(inner)) lbvm = inner;
+                json_t *tbvm = json_object_get(lbvm, "toggleButtonViewModel");
+                if (json_is_object(tbvm)) {
+                    json_t *tb_in = json_object_get(tbvm, "toggleButtonViewModel");
+                    if (json_is_object(tb_in)) tbvm = tb_in;
+                    json_t *dbvm = json_object_get(tbvm, "defaultButtonViewModel");
+                    json_t *bvm = json_is_object(dbvm) ? json_object_get(dbvm, "buttonViewModel") : NULL;
+                    const char *lt = json_is_object(bvm) ? json_string_value(json_object_get(bvm, "title")) : NULL;
+                    if (lt && lt[0] && (isdigit((unsigned char)lt[0]) || (lt[0] == ' ' && isdigit((unsigned char)lt[1])))) {
+                        while (*lt == ' ') lt++;
+                        snprintf(s_last_video_channel.like_count_text,
+                                 sizeof(s_last_video_channel.like_count_text), "%s", lt);
+                    }
+                }
+            }
+        }
+        if (s_last_video_channel.like_count_text[0] == '\0') {
+            json_t *sldr = json_object_get(node, "segmentedLikeDislikeButtonRenderer");
+            if (json_is_object(sldr)) {
+                json_t *lb = json_object_get(sldr, "likeButton");
+                json_t *tbr = json_is_object(lb) ? json_object_get(lb, "toggleButtonRenderer") : NULL;
+                const char *lt = json_is_object(tbr) ? extract_text_obj(json_object_get(tbr, "defaultText")) : NULL;
+                if (lt && lt[0] && isdigit((unsigned char)lt[0])) {
+                    snprintf(s_last_video_channel.like_count_text,
+                             sizeof(s_last_video_channel.like_count_text), "%s", lt);
+                }
+            }
+        }
+
         /* 2. Extraer token de continuacion de la seccion o panel de comentarios */
         if (out_cont_token && out_cont_token[0] == '\0') {
             json_t *isr = json_object_get(node, "itemSectionRenderer");
@@ -3314,43 +3390,80 @@ static int try_fast_parse_next_owner_only(const char *raw_json,
     static const struct {
         const char *token;
         const char *key;
-    } k_owners[4] = {
-        { "\"videoOwnerRenderer\":",        "videoOwnerRenderer" },
-        { "\"slimOwnerRenderer\":",         "slimOwnerRenderer" },
-        { "\"reelPlayerHeaderRenderer\":",  "reelPlayerHeaderRenderer" },
-        { "\"decoratedAvatarViewModel\":",  "decoratedAvatarViewModel" }
+    } k_slices[7] = {
+        { "\"videoOwnerRenderer\":",               "videoOwnerRenderer" },
+        { "\"slimOwnerRenderer\":",                "slimOwnerRenderer" },
+        { "\"reelPlayerHeaderRenderer\":",         "reelPlayerHeaderRenderer" },
+        { "\"decoratedAvatarViewModel\":",         "decoratedAvatarViewModel" },
+        { "\"commentsEntryPointHeaderRenderer\":", "commentsEntryPointHeaderRenderer" },
+        { "\"likeButtonViewModel\":",              "likeButtonViewModel" },
+        { "\"segmentedLikeDislikeButtonRenderer\":", "segmentedLikeDislikeButtonRenderer" }
     };
 
     if (!raw_json) return 0;
     int matched = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 7; i++) {
         if (i == 3 && out_avatar_url && out_avatar_url[0] != '\0') {
-            break;
+            continue;
+        }
+        if (i == 6 && s_last_video_channel.like_count_text[0] != '\0') {
+            continue;
         }
         const char *obj_ptr = NULL;
         size_t obj_len = 0;
-        if (find_json_key_object_slice(raw_json, k_owners[i].token, &obj_ptr, &obj_len)) {
+        if (find_json_key_object_slice(raw_json, k_slices[i].token, &obj_ptr, &obj_len)) {
             json_error_t jerr;
             json_t *sub = json_loadb(obj_ptr, obj_len, 0, &jerr);
             if (sub) {
                 json_t *wrap = json_object();
                 if (wrap) {
-                    json_object_set_new(wrap, k_owners[i].key, sub);
+                    json_object_set_new(wrap, k_slices[i].key, sub);
                     walk_next_metadata(wrap, 0, out_channel, channel_sz,
                                        out_avatar_url, avatar_sz,
                                        NULL, 0, NULL, 0, out_count);
                     json_decref(wrap);
-                    matched = 1;
+                    if (i < 4) matched = 1;
                 } else {
                     json_decref(sub);
                 }
             }
         }
-        if (matched && s_last_video_channel.channel_id[0] != '\0' &&
-            (!out_avatar_url || out_avatar_url[0] != '\0')) {
-            break;
+    }
+
+    /* Extraer contador real de comentarios desde engagementPanelTitleHeaderRenderer del panel de comentarios */
+    if (s_last_video_channel.comment_count_text[0] == '\0') {
+        const char *scan = raw_json;
+        while ((scan = strstr(scan, "\"engagementPanelTitleHeaderRenderer\":")) != NULL) {
+            const char *obj_ptr = NULL;
+            size_t obj_len = 0;
+            if (find_json_key_object_slice(scan, "\"engagementPanelTitleHeaderRenderer\":", &obj_ptr, &obj_len)) {
+                json_error_t jerr;
+                json_t *sub = json_loadb(obj_ptr, obj_len, 0, &jerr);
+                if (sub) {
+                    const char *ci = extract_text_obj(json_object_get(sub, "contextualInfo"));
+                    const char *tl = extract_text_obj(json_object_get(sub, "title"));
+                    int is_cm_hdr = 0;
+                    if (tl && tl[0]) {
+                        if (strstr(tl, "Coment") || strstr(tl, "coment") ||
+                            strstr(tl, "Comment") || strstr(tl, "comment") ||
+                            strstr(tl, "Kommentar") || strstr(tl, "Комментар") ||
+                            strstr(tl, "\xe3\x82\xb3\xe3\x83\xa1\xe3\x83\xb3\xe3\x83\x88")) {
+                            is_cm_hdr = 1;
+                        }
+                    }
+                    if (ci && ci[0] && (is_cm_hdr || isdigit((unsigned char)ci[0]))) {
+                        snprintf(s_last_video_channel.comment_count_text,
+                                 sizeof(s_last_video_channel.comment_count_text), "%s", ci);
+                        json_decref(sub);
+                        break;
+                    }
+                    json_decref(sub);
+                }
+            }
+            scan += 37;
         }
     }
+
     return matched;
 }
 
@@ -3413,13 +3526,15 @@ InnerTubeStatus innertube_get_comments(AuthSession *session,
                                        out_count)) {
         free(raw_buf.data);
         raw_buf.data = NULL;
-        vt_log(VT_LOG_INFO, "[InnerTube] /next (fast) video=%s canal='%s' id=%s handle=%s subs='%s' avatar=%s",
+        vt_log(VT_LOG_INFO, "[InnerTube] /next (fast) video=%s canal='%s' id=%s handle=%s subs='%s' avatar=%s cc='%s' lk='%s'",
                video_id,
                (out_channel && out_channel[0]) ? out_channel : "",
                s_last_video_channel.channel_id,
                s_last_video_channel.handle,
                s_last_video_channel.subscribers,
-               (out_avatar_url && out_avatar_url[0]) ? "si" : "no");
+               (out_avatar_url && out_avatar_url[0]) ? "si" : "no",
+               s_last_video_channel.comment_count_text,
+               s_last_video_channel.like_count_text);
         return IT_OK;
     }
 
@@ -5543,6 +5658,22 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
             int is_adaptive = 0;
             unsigned int sel_h = 0;
             extract_caption_tracks_from_player_json(root, video_id);
+            {
+                json_t *vd = json_object_get(root, "videoDetails");
+                if (json_is_object(vd)) {
+                    const char *vtitle = json_string_value(json_object_get(vd, "title"));
+                    const char *vauth  = json_string_value(json_object_get(vd, "author"));
+                    const char *lstr   = json_string_value(json_object_get(vd, "lengthSeconds"));
+                    const char *vcnt   = json_string_value(json_object_get(vd, "viewCount"));
+                    if (s_it_pool_mtx >= 0) sceKernelLockMutex(s_it_pool_mtx, 1, NULL);
+                    snprintf(s_last_player_vid, sizeof(s_last_player_vid), "%s", video_id);
+                    snprintf(s_last_player_title, sizeof(s_last_player_title), "%s", (vtitle && vtitle[0]) ? vtitle : "");
+                    snprintf(s_last_player_author, sizeof(s_last_player_author), "%s", (vauth && vauth[0]) ? vauth : "");
+                    s_last_player_duration = (lstr && atoi(lstr) > 0) ? (unsigned int)atoi(lstr) : 0;
+                    s_last_player_views = (vcnt && vcnt[0]) ? strtoul(vcnt, NULL, 10) : 0;
+                    if (s_it_pool_mtx >= 0) sceKernelUnlockMutex(s_it_pool_mtx, 1);
+                }
+            }
             int ok = pick_best_mp4_from_player_json(root, max_quality > 0 ? max_quality : 720,
                                                     out_url, out_size,
                                                     out_audio_url, audio_size,
@@ -5572,4 +5703,210 @@ InnerTubeStatus innertube_extract_direct_stream(AuthSession *session,
     }
 
     return IT_ERR_NETWORK;
+}
+
+int innertube_get_last_player_details(const char *video_id,
+                                      char *out_title, size_t title_sz,
+                                      char *out_author, size_t author_sz,
+                                      unsigned int *out_duration,
+                                      unsigned long *out_views)
+{
+    if (!video_id || !video_id[0]) return 0;
+    it_ensure_mutex();
+    int found = 0;
+    if (s_it_pool_mtx >= 0) sceKernelLockMutex(s_it_pool_mtx, 1, NULL);
+    if (strcmp(s_last_player_vid, video_id) == 0) {
+        if (out_title && title_sz > 0) snprintf(out_title, title_sz, "%s", s_last_player_title);
+        if (out_author && author_sz > 0) snprintf(out_author, author_sz, "%s", s_last_player_author);
+        if (out_duration) *out_duration = s_last_player_duration;
+        if (out_views) *out_views = s_last_player_views;
+        found = 1;
+    }
+    if (s_it_pool_mtx >= 0) sceKernelUnlockMutex(s_it_pool_mtx, 1);
+    return found;
+}
+
+static void walk_account_menu_node(json_t *node, int depth,
+                                   char *out_name, size_t name_sz,
+                                   char *out_avatar_url, size_t avatar_sz,
+                                   int *out_selected_found)
+{
+    if (!node || depth > 24) return;
+    if (json_is_object(node)) {
+        /* 1. accountItem / accountItemRenderer (usado por TVHTML5 /account/accounts_list) */
+        const char *item_keys[2] = { "accountItem", "accountItemRenderer" };
+        for (int i = 0; i < 2; i++) {
+            json_t *ai = json_object_get(node, item_keys[i]);
+            if (json_is_object(ai)) {
+                int is_sel = json_is_true(json_object_get(ai, "isSelected"));
+                const char *nm = extract_text_obj(json_object_get(ai, "accountName"));
+                const char *av = extract_thumbnail_url(json_object_get(ai, "accountPhoto"));
+                if (av && av[0] && (is_sel || !(*out_selected_found) || out_avatar_url[0] == '\0')) {
+                    normalize_yt3_jpeg_url(av, out_avatar_url, avatar_sz, 0);
+                    if (nm && nm[0] && out_name && name_sz > 0) {
+                        snprintf(out_name, name_sz, "%s", nm);
+                    }
+                    if (is_sel) *out_selected_found = 1;
+                }
+            }
+        }
+
+        /* 2. activeAccountHeaderRenderer / googleAccountHeaderRenderer */
+        json_t *aahr = json_object_get(node, "activeAccountHeaderRenderer");
+        if (!json_is_object(aahr)) aahr = json_object_get(node, "googleAccountHeaderRenderer");
+        if (json_is_object(aahr)) {
+            const char *nm = extract_text_obj(json_object_get(aahr, "accountName"));
+            if (!nm || !nm[0]) nm = extract_text_obj(json_object_get(aahr, "name"));
+            if (nm && nm[0] && out_name && name_sz > 0 && out_name[0] == '\0') {
+                snprintf(out_name, name_sz, "%s", nm);
+            }
+            const char *av = extract_thumbnail_url(json_object_get(aahr, "accountPhoto"));
+            if (av && av[0] && out_avatar_url && avatar_sz > 0 && out_avatar_url[0] == '\0') {
+                normalize_yt3_jpeg_url(av, out_avatar_url, avatar_sz, 0);
+                *out_selected_found = 1;
+            }
+        }
+
+        /* 3. guideAccountEntryRenderer / pivotBarItemRenderer (usado por TVHTML5 /guide) */
+        json_t *gaer = json_object_get(node, "guideAccountEntryRenderer");
+        if (!json_is_object(gaer)) gaer = json_object_get(node, "accountEntryRenderer");
+        if (json_is_object(gaer)) {
+            const char *nm = extract_text_obj(json_object_get(gaer, "title"));
+            if (!nm || !nm[0]) nm = extract_text_obj(json_object_get(gaer, "accountName"));
+            const char *av = extract_thumbnail_url(json_object_get(gaer, "thumbnail"));
+            if (!av || !av[0]) av = extract_thumbnail_url(json_object_get(gaer, "accountPhoto"));
+            if (av && av[0] && out_avatar_url && avatar_sz > 0 && out_avatar_url[0] == '\0') {
+                normalize_yt3_jpeg_url(av, out_avatar_url, avatar_sz, 0);
+                if (nm && nm[0] && out_name && name_sz > 0 && out_name[0] == '\0') {
+                    snprintf(out_name, name_sz, "%s", nm);
+                }
+            }
+        }
+
+        /* 4. Respaldo generico: cualquier campo accountPhoto en la respuesta de cuenta */
+        if (out_avatar_url && avatar_sz > 0 && out_avatar_url[0] == '\0') {
+            json_t *ap = json_object_get(node, "accountPhoto");
+            if (json_is_object(ap)) {
+                const char *av = extract_thumbnail_url(ap);
+                if (av && av[0]) {
+                    normalize_yt3_jpeg_url(av, out_avatar_url, avatar_sz, 0);
+                }
+            }
+        }
+
+        const char *k;
+        json_t *v;
+        json_object_foreach(node, k, v) {
+            if (*out_selected_found && out_avatar_url && out_avatar_url[0] != '\0') {
+                break;
+            }
+            walk_account_menu_node(v, depth + 1, out_name, name_sz, out_avatar_url, avatar_sz, out_selected_found);
+        }
+    } else if (json_is_array(node)) {
+        size_t i;
+        json_t *v;
+        json_array_foreach(node, i, v) {
+            if (*out_selected_found && out_avatar_url && out_avatar_url[0] != '\0') {
+                break;
+            }
+            walk_account_menu_node(v, depth + 1, out_name, name_sz, out_avatar_url, avatar_sz, out_selected_found);
+        }
+    }
+}
+
+static void try_innertube_account_endpoint(AuthSession *session,
+                                           const char *endpoint,
+                                           InnerTubeClientType client_type,
+                                           const char *hl,
+                                           const char *safe_gl,
+                                           char *out_name, size_t name_sz,
+                                           char *out_avatar_url, size_t avatar_sz)
+{
+    json_t *req = json_object();
+    json_t *ctx = json_object();
+    json_t *cli = json_object();
+    if (client_type == IT_CLIENT_TV) {
+        json_object_set_new(cli, "clientName", json_string("TVHTML5"));
+        json_object_set_new(cli, "clientVersion", json_string("7.20240724.13.00"));
+        json_object_set_new(cli, "clientScreen", json_string("WATCH"));
+    } else {
+        json_object_set_new(cli, "clientName", json_string("WEB"));
+        json_object_set_new(cli, "clientVersion", json_string("2.20240725.01.00"));
+    }
+    json_object_set_new(cli, "hl", json_string((hl && hl[0]) ? hl : i18n_get_hl()));
+    json_object_set_new(cli, "gl", json_string(safe_gl));
+    json_object_set_new(ctx, "client", cli);
+    json_object_set_new(req, "context", ctx);
+    char *payload = json_dumps(req, JSON_COMPACT);
+    json_decref(req);
+    if (!payload) return;
+
+    char url[256];
+    snprintf(url, sizeof(url), "%s/%s?prettyPrint=false", INNERTUBE_BASE_URL, endpoint);
+    long http_code = 0;
+    InnerTubeBuffer raw_buf = {0};
+    InnerTubeStatus st = execute_innertube_http_post(url, payload, session, client_type, &http_code, &raw_buf);
+    if (st == IT_OK && http_code == 401 && session && session->logged_in) {
+        free(raw_buf.data);
+        raw_buf.data = NULL;
+        if (auth_refresh_access_token(session) == AUTH_OK) {
+            st = execute_innertube_http_post(url, payload, session, client_type, &http_code, &raw_buf);
+        }
+    }
+    free(payload);
+
+    vt_log(VT_LOG_DEBUG, "[InnerTube] Perfil /%s (%s) http=%ld bytes=%u",
+           endpoint, (client_type == IT_CLIENT_TV) ? "TV" : "WEB",
+           http_code, (unsigned int)raw_buf.size);
+
+    if (st == IT_OK && http_code == 200 && raw_buf.data) {
+        json_error_t jerr;
+        json_t *root = json_loads(raw_buf.data, 0, &jerr);
+        if (root) {
+            int sel_found = 0;
+            walk_account_menu_node(root, 0, out_name, name_sz, out_avatar_url, avatar_sz, &sel_found);
+            json_decref(root);
+        }
+    }
+    free(raw_buf.data);
+}
+
+InnerTubeStatus innertube_get_account_profile(AuthSession *session,
+                                              const char *hl,
+                                              const char *gl,
+                                              char *out_name,
+                                              size_t name_sz,
+                                              char *out_avatar_url,
+                                              size_t avatar_sz)
+{
+    if (out_name && name_sz > 0) out_name[0] = '\0';
+    if (out_avatar_url && avatar_sz > 0) out_avatar_url[0] = '\0';
+    if (!session || !session->logged_in) return IT_ERR_UNAUTHORIZED;
+
+    if (auth_ensure_valid_token(session) != AUTH_OK) {
+        return IT_ERR_UNAUTHORIZED;
+    }
+
+    const char *safe_gl = sanitize_innertube_gl(gl);
+
+    /* 1. Endpoint oficial de YouTube TV OAuth: /account/accounts_list (accountItemRenderer + accountPhoto) */
+    try_innertube_account_endpoint(session, "account/accounts_list", IT_CLIENT_TV,
+                                   hl, safe_gl, out_name, name_sz, out_avatar_url, avatar_sz);
+
+    /* 2. Respaldo TVHTML5 /guide (avatar en la barra de navegacion autenticada) */
+    if (!out_avatar_url || out_avatar_url[0] == '\0') {
+        try_innertube_account_endpoint(session, "guide", IT_CLIENT_TV,
+                                       hl, safe_gl, out_name, name_sz, out_avatar_url, avatar_sz);
+    }
+
+    /* 3. Respaldo /account/account_menu (TV y WEB) */
+    if (!out_avatar_url || out_avatar_url[0] == '\0') {
+        try_innertube_account_endpoint(session, "account/account_menu", IT_CLIENT_TV,
+                                       hl, safe_gl, out_name, name_sz, out_avatar_url, avatar_sz);
+    }
+
+    vt_log(VT_LOG_INFO, "[InnerTube] Perfil de cuenta: nombre='%s' avatar=%s",
+           (out_name && out_name[0]) ? out_name : "",
+           (out_avatar_url && out_avatar_url[0]) ? "si" : "no");
+    return (out_avatar_url && out_avatar_url[0]) ? IT_OK : IT_ERR_NETWORK;
 }

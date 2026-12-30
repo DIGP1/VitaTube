@@ -9,5 +9,7 @@
 int vt_log_init(void);
 void vt_log(int level, const char *format, ...);
 void vt_log_finish(void);
+int vt_log_is_file_enabled(void);
+void vt_log_set_file_enabled(int enabled);
 
 #endif
